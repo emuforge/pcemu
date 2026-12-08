@@ -92,8 +92,8 @@ impl Watched for WatchedConsole {
 
     fn entered(&self, from: u32) -> Option<Call> {
         let entry = self.pc();
-        // Public System Card API jump table lives at $E000..=$E0E3 (bank $00 mapped in MPR7).
-        if (0xE000..=0xE0E3).contains(&entry) && self.in_firmware(entry) && from < 0xE000 {
+        // Public System Card API jump table lives at $E000..=$E0FF (bank $00 mapped in MPR7).
+        if (0xE000..=0xE0FF).contains(&entry) && self.in_firmware(entry) && from < 0xE000 {
             let back = 0x2100 | u32::from(self.console.cpu().s.wrapping_add(2));
             Some(Call { entry, from, back })
         } else {

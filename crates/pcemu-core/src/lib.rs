@@ -11,6 +11,7 @@ pub mod arcade;
 pub mod cdrom;
 pub mod console;
 pub mod disc;
+pub mod font;
 pub mod hucard;
 pub mod input;
 pub mod psg;
@@ -287,21 +288,22 @@ mod tests {
         }
 
         // IPL tests:
-        // 1. Reads $FFF5 -> stores in $2020 (must be $80)
-        // 2. Calls EX_MEMOPEN ($E0DE) -> stores A ($68), X ($80), Y ($00) in $2021..$2023
-        // 3. Sets up a 1-subpalette BG color table at $2400 with color 0 = $01FF (white)
-        //    and queues $221F = 2, $2220/$2221 = $2400, $2222 = 1
-        // 4. Calls EX_VSYNC ($E07B) so VBlank IRQ1 uploads the palette and clears $221F
-        // 5. Disables VD_IRQ via EX_IRQOFF ($E087) and calls EX_VSYNC ($E07B) — must NOT hang!
-        // 6. Writes $42 to $2024 to prove completion.
+        // 1. Reads $FFF4 ($68) and $FFF5 ($80) -> stores in $2025 and $2020
+        // 2. Sets Y=$5A and calls EX_MEMOPEN ($E0DE) -> stores A ($68), X ($03), Y ($5A preserved)
+        // 3. Queues VBlank palette upload ($221F = 2) and waits on EX_VSYNC ($E07B)
+        // 4. Calls EX_COLORCMD ($E0E4) directly and checks A=0, C=1, $221F=0
+        // 5. Disables VD_IRQ via EX_IRQOFF ($E087) and calls EX_VSYNC ($E07B) — re-enables VD_IRQ
         #[rustfmt::skip]
         let ipl: Vec<u8> = vec![
-            0xAD, 0xF5, 0xFF,       // LDA $FFF5
+            0xAD, 0xF5, 0xFF,       // LDA $FFF5 ($80)
             0x85, 0x20,             // STA $20
-            0x20, 0xDE, 0xE0,       // JSR EX_MEMOPEN
+            0xAD, 0xF4, 0xFF,       // LDA $FFF4 ($68)
+            0x85, 0x25,             // STA $25
+            0xA0, 0x5A,             // LDY #$5A
+            0x20, 0xDE, 0xE0,       // JSR EX_MEMOPEN (A=$68, X=$03, Y=$5A, C=0)
             0x85, 0x21,             // STA $21 ($68)
-            0x86, 0x22,             // STX $22 ($80)
-            0x84, 0x23,             // STY $23 ($00)
+            0x86, 0x22,             // STX $22 ($03)
+            0x84, 0x23,             // STY $23 ($5A)
             // Write white ($01FF) to $2400/$2401
             0xA9, 0xFF, 0x8D, 0x00, 0x24,
             0xA9, 0x01, 0x8D, 0x01, 0x24,
@@ -313,7 +315,12 @@ mod tests {
             0xA9, 0x02, 0x8D, 0x1F, 0x22,
             // Wait for VBlank (uploads VCE palette and clears $221F)
             0x20, 0x7B, 0xE0,       // JSR EX_VSYNC
-            // Disable VD_IRQ and call EX_VSYNC again (must return immediately)
+            // Direct EX_COLORCMD ($E0E4)
+            0xA9, 0x02, 0x8D, 0x1F, 0x22,
+            0x20, 0xE4, 0xE0,       // JSR EX_COLORCMD -> A=0, C=1
+            0x08, 0x68,             // PHP; PLA (capture flags)
+            0x85, 0x26,             // STA $26
+            // Disable VD_IRQ and call EX_VSYNC again (must re-enable VD_IRQ and return)
             0x20, 0x87, 0xE0,       // JSR EX_IRQOFF
             0x20, 0x7B, 0xE0,       // JSR EX_VSYNC
             0xA9, 0x42, 0x85, 0x24, // LDA #$42; STA $24
@@ -321,15 +328,208 @@ mod tests {
         ];
         let disc = Box::new(MockDisc { ipl_code: ipl });
         let mut console = Console::load_disc(disc, Settings::default()).unwrap();
-        for _ in 0..3 {
+        for _ in 0..4 {
             console.run_frame(Input::default());
         }
         assert_eq!(console.ram()[0x20], 0x80);
+        assert_eq!(console.ram()[0x25], 0x68);
         assert_eq!(console.ram()[0x21], 0x68);
-        assert_eq!(console.ram()[0x22], 0x80);
-        assert_eq!(console.ram()[0x23], 0x00);
+        assert_eq!(console.ram()[0x22], 0x03);
+        assert_eq!(console.ram()[0x23], 0x5A);
         assert_eq!(console.ram()[0x24], 0x42);
-        assert_eq!(console.ram()[0x021F], 0x00); // cleared by VBlank IRQ1
+        assert_ne!(console.ram()[0x26] & 0x01, 0); // Carry set by EX_COLORCMD
+        assert_eq!(console.ram()[0x021F], 0x00); // cleared by EX_COLORCMD / VBlank
+    }
+
+    #[test]
+    fn syscard_irq_m_dispatches_vsync_hsync_and_ipl_splash_loads() {
+        struct SplashDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for SplashDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 16 }]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                let user = &mut bytes[16..2064];
+                match sector {
+                    1 => {
+                        // IPL at LBA 2 (1 sector -> $4000); splash flags $01 at LBA 4, 1 tile sector -> VRAM $1000
+                        user[0..20].copy_from_slice(&[
+                            0x00, 0x00, 0x02, 0x01, 0x00, 0x40, 0x00, 0x40, 0x00, 0x01, 0x02, 0x03,
+                            0x04, 0x01, 0x00, 0x00, 0x04, 0x01, 0x00, 0x10,
+                        ]);
+                        user[0x20..0x37].copy_from_slice(b"PC Engine CD-ROM SYSTEM");
+                    }
+                    2 => {
+                        let n = self.ipl_code.len().min(2048);
+                        user[..n].copy_from_slice(&self.ipl_code[..n]);
+                    }
+                    4 => {
+                        // Splash palette: color 0 = $01FF, color 1 = $0038
+                        user[0..4].copy_from_slice(&[0xFF, 0x01, 0x38, 0x00]);
+                    }
+                    5 => {
+                        // Splash BAT: tile $0100 (VRAM $1000)
+                        user[0..2].copy_from_slice(&[0x00, 0x01]);
+                    }
+                    6 => {
+                        // Splash tile data: solid color 1 on plane 0
+                        user[0..16].fill(0xFF);
+                    }
+                    _ => {}
+                }
+                true
+            }
+        }
+
+        // Code at $4000 installs VSync handler at $4040 and HSync handler at $4044,
+        // sets RCR=$67 via EX_SETRCR, enables RCR via EX_RCRON, enables $20F5=$50 (bit 4 + bit 6),
+        // also installs soft-reset vector (A=6) at $4050, and loops.
+        let mut ipl = vec![0xEAu8; 0x60];
+        #[rustfmt::skip]
+        let main_code: &[u8] = &[
+            0xA9, 0x04, 0xA2, 0x40, 0xA0, 0x40, 0x20, 0x5D, 0xE0, // EX_SETVEC(4, $4040) VSync
+            0xA9, 0x05, 0xA2, 0x44, 0xA0, 0x40, 0x20, 0x5D, 0xE0, // EX_SETVEC(5, $4044) HSync
+            0xA9, 0x06, 0xA2, 0x50, 0xA0, 0x40, 0x20, 0x5D, 0xE0, // EX_SETVEC(6, $4050) SoftReset
+            0xA9, 0x67, 0xA2, 0x00, 0x20, 0xA8, 0xE0,             // EX_SETRCR($0067)
+            0x20, 0x7E, 0xE0,                                     // EX_RCRON
+            0xA9, 0x50, 0x85, 0xF5,                               // LDA #$50; STA $20F5 (VSync|HSync)
+            0x58,                                                 // CLI
+            0x80, 0xFE,                                           // BRA -2
+        ];
+        ipl[..main_code.len()].copy_from_slice(main_code);
+        // $4040: INC $2030; RTS (VSync counter)
+        ipl[0x40..0x44].copy_from_slice(&[0xEE, 0x30, 0x20, 0x60]);
+        // $4044: INC $2031; RTS (HSync counter)
+        ipl[0x44..0x48].copy_from_slice(&[0xEE, 0x31, 0x20, 0x60]);
+
+        let disc = Box::new(SplashDisc { ipl_code: ipl });
+        let mut console = Console::load_disc(disc, Settings::default()).unwrap();
+        for _ in 0..3 {
+            console.run_frame(Input::default());
+        }
+        // Verify IPL splash palette was copied to $3800..$3804 during boot_disc().
+        assert_eq!(&console.ram()[0x1800..0x1804], &[0xFF, 0x01, 0x38, 0x00]);
+        assert!(console.ram()[0x30] >= 2, "VSync ($20F5 bit 4) must fire");
+        assert!(console.ram()[0x31] >= 2, "HSync ($20F5 bit 6) must fire");
+        assert_eq!(console.ram()[0x0284], 0x50);
+        assert_eq!(console.ram()[0x0285], 0x40);
+    }
+
+    #[test]
+    fn syscard_bram_hubm_filesystem_and_font_scrmod_psg_work() {
+        struct MockDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for MockDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 16 }]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                let user = &mut bytes[16..2064];
+                if sector == 1 {
+                    user[0..13].copy_from_slice(&[
+                        0x00, 0x00, 0x02, 0x01, 0x00, 0x40, 0x00, 0x40, 0x00, 0x01, 0x02, 0x03,
+                        0x04,
+                    ]);
+                    user[0x20..0x37].copy_from_slice(b"PC Engine CD-ROM SYSTEM");
+                } else if sector == 2 {
+                    let n = self.ipl_code.len().min(2048);
+                    user[..n].copy_from_slice(&self.ipl_code[..n]);
+                }
+                true
+            }
+        }
+
+        let mut ipl = vec![0xEAu8; 0x140];
+        // Names at $4100 ("SAVE1       ") and $4110 ("SAVE2       "), payloads at $4120 and $4124.
+        ipl[0x100..0x10C].copy_from_slice(b"SAVE1       ");
+        ipl[0x110..0x11C].copy_from_slice(b"SAVE2       ");
+        ipl[0x120..0x124].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        ipl[0x124..0x128].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        #[rustfmt::skip]
+        let code: &[u8] = &[
+            // 1. BM_FORMAT ($E048) + BM_FREE ($E04B) -> store _cx to $2040..$2041
+            0x20, 0x48, 0xE0,                   // JSR BM_FORMAT
+            0x20, 0x4B, 0xE0,                   // JSR BM_FREE
+            0xA5, 0xFC, 0x85, 0x40,             // LDA _cl; STA $40
+            0xA5, 0xFD, 0x85, 0x41,             // LDA _ch; STA $41
+            // 2. BM_WRITE SAVE1 (4 bytes from $4120)
+            0xA9, 0x20, 0x85, 0xFA, 0xA9, 0x41, 0x85, 0xFB, // _bx = $4120
+            0xA9, 0x00, 0x85, 0xF8, 0xA9, 0x41, 0x85, 0xF9, // _ax = $4100 (name)
+            0xA9, 0x04, 0x85, 0xFC, 0xA9, 0x00, 0x85, 0xFD, // _cx = 4
+            0x20, 0x51, 0xE0,                               // JSR BM_WRITE
+            0x85, 0x42,                                     // STA $42 (expect 0)
+            // 3. BM_WRITE SAVE2 (4 bytes from $4124)
+            0xA9, 0x24, 0x85, 0xFA, 0xA9, 0x41, 0x85, 0xFB,
+            0xA9, 0x10, 0x85, 0xF8, 0xA9, 0x41, 0x85, 0xF9,
+            0xA9, 0x04, 0x85, 0xFC, 0xA9, 0x00, 0x85, 0xFD,
+            0x20, 0x51, 0xE0,
+            0x85, 0x43,                                     // STA $43 (expect 0)
+            // 4. BM_FILES index 2 -> $2500, and index 3 (past end)
+            0xA9, 0x02, 0x85, 0xF8,
+            0xA9, 0x00, 0x85, 0xFA, 0xA9, 0x25, 0x85, 0xFB,
+            0x20, 0x57, 0xE0,
+            0x85, 0x44,                                     // STA $44 (expect 0)
+            0xA5, 0xF8, 0x85, 0x45,                         // _al -> $45 (total = 2)
+            0xA9, 0x03, 0x85, 0xF8,
+            0x20, 0x57, 0xE0,
+            0x85, 0x46,                                     // STA $46 (expect 1 = past end)
+            // 5. BM_DELETE SAVE1, then BM_READ SAVE2 -> $2520
+            0xA9, 0x00, 0x85, 0xF8, 0xA9, 0x41, 0x85, 0xF9,
+            0x20, 0x54, 0xE0,
+            0x85, 0x47,                                     // STA $47 (expect 0)
+            0xA9, 0x20, 0x85, 0xFA, 0xA9, 0x25, 0x85, 0xFB, // _bx = $2520
+            0xA9, 0x10, 0x85, 0xF8, 0xA9, 0x41, 0x85, 0xF9, // _ax = $4110 (SAVE2)
+            0xA9, 0x04, 0x85, 0xFC, 0xA9, 0x00, 0x85, 0xFD, // _cx = 4
+            0x20, 0x4E, 0xE0,
+            0x85, 0x48,                                     // STA $48 (expect 0)
+            // 6. EX_GETFNT ($E060) for 'A' ($0041) 16x16 -> $2540
+            0xA9, 0x41, 0x85, 0xF8, 0xA9, 0x00, 0x85, 0xF9,
+            0xA9, 0x40, 0x85, 0xFA, 0xA9, 0x25, 0x85, 0xFB,
+            0xA9, 0x00, 0x85, 0xFF,
+            0x20, 0x60, 0xE0,
+            0x84, 0x49,                                     // STY $49 (expect 32)
+            // 7. EX_SCRMOD valid (Y=$1C) then invalid (Y=$20) must preserve $2246=$1C
+            0xA9, 0x00, 0xA2, 0x20, 0xA0, 0x1C, 0x20, 0x6F, 0xE0,
+            0xA9, 0x00, 0xA2, 0x20, 0xA0, 0x20, 0x20, 0x6F, 0xE0,
+            0x85, 0x4A,                                     // STA $4A (expect 1 = rejected)
+            // 8. PSG_BIOS PSG_BANK (fn=3, _al=$12, _ah=$34) and PSG_MSTAT (fn=$0C)
+            0xA9, 0x12, 0x85, 0xF8, 0xA9, 0x34, 0x85, 0xF9,
+            0xA9, 0x03, 0x85, 0xFF, 0x20, 0xD8, 0xE0,
+            0xA9, 0x0C, 0x85, 0xFF, 0x20, 0xD8, 0xE0,
+            0x85, 0x4B,                                     // STA $4B (expect 0)
+            0xA9, 0x77, 0x85, 0x4C,                         // done marker
+            0x80, 0xFE,
+        ];
+        ipl[..code.len()].copy_from_slice(code);
+
+        let disc = Box::new(MockDisc { ipl_code: ipl });
+        let mut console = Console::load_disc(disc, Settings::default()).unwrap();
+        console.run_frame(Input::default());
+
+        assert_eq!(console.ram()[0x4C], 0x77);
+        assert_eq!(u16::from_le_bytes([console.ram()[0x40], console.ram()[0x41]]), 0x07DE);
+        assert_eq!(console.ram()[0x42], 0);
+        assert_eq!(console.ram()[0x43], 0);
+        assert_eq!(console.ram()[0x44], 0);
+        assert_eq!(console.ram()[0x45], 2);
+        assert_eq!(console.ram()[0x46], 1);
+        assert_eq!(console.ram()[0x47], 0);
+        assert_eq!(console.ram()[0x48], 0);
+        assert_eq!(&console.ram()[0x0500..0x050C], b"SAVE2       ");
+        assert_eq!(&console.ram()[0x0520..0x0524], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(console.ram()[0x49], 32);
+        assert!(console.ram()[0x0540..0x0560].iter().any(|&b| b != 0));
+        assert_eq!(console.ram()[0x4A], 1);
+        assert_eq!(console.ram()[0x0246], 0x1C);
+        assert_eq!(console.ram()[0x02EB], 0x12);
+        assert_eq!(console.ram()[0x02EC], 0x34);
+        assert_eq!(console.ram()[0x4B], 0);
     }
 
     #[test]

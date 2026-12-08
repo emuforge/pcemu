@@ -10,12 +10,12 @@ use pce_huc6280::{Bus, Huc6280, flag};
 use crate::cdrom::{CdRom, CddaMode};
 use crate::console::Hardware;
 use crate::disc::{SECTOR, from_bcd, lba_to_bcd_msf, sector_user_data, to_bcd};
+use crate::font;
 use crate::vdc::{cr, dcr};
 
-/// Total number of `$E000` System Card 3.0 jump-table entries (`$E000`..=`$E0E3`),
-/// plus 1 internal trap (`COLOR_CMD_ENTRY = 76`) invoked by our native VBlank `IRQ1` handler.
+/// Total number of `$E000` System Card 3.0 jump-table entries (`$E000`..=`$E0E6`, including
+/// `$E0E4` `EX_COLORCMD` at entry 76).
 pub const NUM_ENTRIES: usize = 77;
-const COLOR_CMD_ENTRY: usize = 76;
 /// Logical base address of the built-in stub `RTS` instructions (`$E100`..`$E14C`).
 pub const STUB_BASE: u16 = 0xE100;
 /// Physical address of `STUB_BASE` in System Card bank `$00`.
@@ -29,6 +29,8 @@ pub const RESET_STUB_PHYS: u32 = 0x00_0200;
 mod zp {
     pub const VDC_CRL: usize = 0x00F3;
     pub const VDC_CRH: usize = 0x00F4;
+    pub const IRQ_MASK: usize = 0x00F5;
+    pub const VDC_SR: usize = 0x00F6;
     pub const VDC_REG: usize = 0x00F7;
     pub const AL: u16 = 0x20F8;
     pub const AH: u16 = 0x20F9;
@@ -49,7 +51,9 @@ mod ram {
     pub const VSYNC_VEC: usize = 0x0208;
     pub const HSYNC_VEC: usize = 0x020A;
     pub const IRQ_MASK: usize = 0x020C;
-    pub const SOFT_RST_VEC: usize = 0x020D;
+    pub const SAT_ADR: usize = 0x0214;
+    pub const SPR_IDX: usize = 0x0216;
+    pub const SPR_BUF: usize = 0x0217;
     pub const COLOR_CMD: usize = 0x021F;
     pub const BGC_PTR: usize = 0x0220;
     pub const BGC_LEN: usize = 0x0222;
@@ -60,12 +64,15 @@ mod ram {
     pub const JOY_OLD: usize = 0x0232;
     pub const VSYNC_CNT: usize = 0x0241;
     pub const VDC_MWR: usize = 0x0242;
+    pub const VDC_DCR: usize = 0x0243;
+    pub const DOT_CLOCK: usize = 0x0244;
     pub const SCR_W_TILES: usize = 0x0245;
     pub const SCR_H_TILES: usize = 0x0246;
     pub const VDC_SR: usize = 0x0249;
     pub const CD_BASE0: usize = 0x0274;
     pub const CD_BASE1: usize = 0x0277;
     pub const RND_SEED: usize = 0x0280;
+    pub const SOFT_RST_VEC: usize = 0x0284;
     pub const CD_RAM_BANK: usize = 0x028B;
 }
 
@@ -113,26 +120,39 @@ impl Asm {
 pub fn build_rom() -> Vec<u8> {
     let mut rom = vec![0xFFu8; 0x4_0000]; // 256 KB (banks $00..=$1F)
 
-    // 1. $E000..=$E0E3 jump table -> JMP ($E100 + idx).
-    for idx in 0..76 {
+    // 1. $E000..=$E0E6 jump table -> JMP ($E100 + idx) (77 entries including $E0E4 EX_COLORCMD).
+    for idx in 0..NUM_ENTRIES {
         let off = idx * 3;
         let target = STUB_BASE + idx as u16;
         rom[off] = 0x4C; // JMP abs
         rom[off + 1..off + 3].copy_from_slice(&target.to_le_bytes());
         rom[0x0100 + idx] = 0x60; // RTS (intercepted before execution)
     }
-    rom[0x0100 + COLOR_CMD_ENTRY] = 0x60; // Internal VBlank color_cmd trap at $E14C
 
     // Native HuC6280 EX_VSYNC ($E07B, entry 41) at $E300:
-    // If VD_IRQ ($20F3 bit 3) is disabled, return immediately without hanging (observed on
-    // Cosmic Fantasy 2). Otherwise enable IRQs and wait for $2241 to increment.
+    // Ensures VD_IRQ ($08) is enabled in $20F3 and VDC CR ($05) (observed via forge-firmware on
+    // Cosmic Fantasy 4 after EX_IRQOFF), enables IRQs, and waits for $2241 to increment.
     let vsync_off = 41 * 3;
     let mut av = Asm::new();
-    av.emit(&[0xAD, 0xF3, 0x20, 0x29, 0x08]); // LDA $20F3; AND #$08
-    let no_irq = av.branch(0xF0); // BEQ done
-    av.emit(&[0x58, 0xAD, 0x41, 0x22, 0xCD, 0x41, 0x22, 0xF0, 0xFB]); // CLI; LDA $2241; CMP $2241; BEQ -5
-    av.patch(no_irq);
-    av.emit(&[0xAD, 0x41, 0x22, 0x60]); // LDA $2241; RTS
+    av.emit(&[0xAD, 0xF3, 0x20, 0x89, 0x08]); // LDA $20F3; BIT #$08
+    let already_on = av.branch(0xD0); // BNE wait_init
+    av.emit(&[
+        0x09, 0x08, // ORA #$08
+        0x8D, 0xF3, 0x20, // STA $20F3
+        0x03, 0x05, // ST0 #$05
+        0x8D, 0x02, 0x00, // STA $0002
+        0xAD, 0xF7, 0x20, // LDA $20F7
+        0x8D, 0x00, 0x00, // STA $0000
+    ]);
+    av.patch(already_on);
+    av.emit(&[
+        0x58, // CLI
+        0xAD, 0x41, 0x22, // LDA $2241
+        0xCD, 0x41, 0x22, // CMP $2241
+        0xF0, 0xFB, // BEQ -5
+        0xAD, 0x41, 0x22, // LDA $2241
+        0x60, // RTS
+    ]);
     debug_assert!(av.code.len() <= 0x40);
     rom[0x0300..0x0300 + av.code.len()].copy_from_slice(&av.code);
     rom[vsync_off + 1..vsync_off + 3].copy_from_slice(&0xE300u16.to_le_bytes());
@@ -147,10 +167,10 @@ pub fn build_rom() -> Vec<u8> {
     rom[0x0201] = 0x80;
     rom[0x0202] = 0xFE;
 
-    // 3. $E210: IRQ2 handler -> if ($220C & $01) == 0 && $2201 < $E0 { JMP ($2200) } else { RTI }
+    // 3. $E210: IRQ2 handler -> if ($20F5 & $01) != 0 && $2201 < $E0 { JMP ($2200) } else { RTI }
     let mut a = Asm::new();
-    a.emit(&[0x48, 0xAD, 0x0C, 0x22, 0x29, 0x01]); // PHA; LDA $220C; AND #$01
-    let b1 = a.branch(0xD0); // BNE default
+    a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x01]); // PHA; LDA $20F5; AND #$01
+    let b1 = a.branch(0xF0); // BEQ default
     a.emit(&[0xAD, 0x01, 0x22, 0xC9, 0xE0]); // LDA $2201; CMP #$E0
     let b2 = a.branch(0xB0); // BCS default
     a.emit(&[0x68, 0x6C, 0x00, 0x22]); // PLA; JMP ($2200)
@@ -159,10 +179,13 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x68, 0x40]); // PLA; RTI
     rom[0x0210..0x0210 + a.code.len()].copy_from_slice(&a.code);
 
-    // 4. $E230: IRQ1 handler.
+    // 4. $E400: IRQ1 handler.
+    //    $20F5 (irq_m) bit 1 ($02): 1 = jump directly to user ($2202), 0 = built-in System Card IRQ1.
+    //    Inside built-in IRQ1: bit 6 ($40) enables HSync ($220A), bit 4 ($10) enables VSync ($2208),
+    //    bit 7 ($80) disables EX_JOYSNS polling.
     let mut a = Asm::new();
-    a.emit(&[0x48, 0xAD, 0x0C, 0x22, 0x29, 0x02]); // PHA; LDA $220C; AND #$02
-    let skip_user = a.branch(0xD0); // BNE builtin
+    a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x02]); // PHA; LDA $20F5; AND #$02
+    let skip_user = a.branch(0xF0); // BEQ builtin
     a.emit(&[0xAD, 0x03, 0x22, 0xC9, 0xE0]); // LDA $2203; CMP #$E0
     let skip_rom = a.branch(0xB0); // BCS builtin
     a.emit(&[0x68, 0x6C, 0x02, 0x22]); // PLA; JMP ($2202)
@@ -170,12 +193,12 @@ pub fn build_rom() -> Vec<u8> {
     a.patch(skip_rom);
     // Built-in System Card IRQ1 handler:
     a.emit(&[0xDA, 0x5A]); // PHX; PHY
-    a.emit(&[0xAD, 0x00, 0x00, 0x8D, 0x49, 0x22]); // LDA $0000; STA $2249 (vdc_sr)
-    // Check RCR (bit 2): if set && ($220C & $20) == 0 && $220B < $E0 -> JSR $E2F0
+    a.emit(&[0xAD, 0x00, 0x00, 0x8D, 0xF6, 0x20, 0x8D, 0x49, 0x22]); // LDA $0000; STA $20F6; STA $2249
+    // Check RCR (bit 2): if set && ($20F5 & $40) != 0 && $220B < $E0 -> JSR $E2F0
     a.emit(&[0x29, 0x04]); // AND #$04
     let no_rcr = a.branch(0xF0); // BEQ skip_hsync
-    a.emit(&[0xAD, 0x0C, 0x22, 0x29, 0x20]); // LDA $220C; AND #$20
-    let hsync_dis = a.branch(0xD0); // BNE skip_hsync
+    a.emit(&[0xAD, 0xF5, 0x20, 0x29, 0x40]); // LDA $20F5; AND #$40
+    let hsync_dis = a.branch(0xF0); // BEQ skip_hsync
     a.emit(&[0xAD, 0x0B, 0x22, 0xC9, 0xE0]); // LDA $220B; CMP #$E0
     let hsync_rom = a.branch(0xB0); // BCS skip_hsync
     a.emit(&[0x20, 0xF0, 0xE2]); // JSR $E2F0 -> JMP ($220A)
@@ -193,30 +216,30 @@ pub fn build_rom() -> Vec<u8> {
     let no_color = a.branch(0xF0); // BEQ skip_color
     a.emit(&[0x20, 0x4C, 0xE1]); // JSR $E14C (internal color_cmd trap)
     a.patch(no_color);
-    // Poll joypads unless ($220C & $80) != 0:
-    a.emit(&[0xAD, 0x0C, 0x22]); // LDA $220C
+    // Poll joypads unless ($20F5 & $80) != 0:
+    a.emit(&[0xAD, 0xF5, 0x20]); // LDA $20F5
     let joy_dis = a.branch(0x30); // BMI skip_joy
     a.emit(&[0x20, 0x63, 0xE0]); // JSR EX_JOYSNS ($E063)
     a.patch(joy_dis);
-    // Call user VSync ($2208) if ($220C & $10) == 0 && $2209 < $E0:
-    a.emit(&[0xAD, 0x0C, 0x22, 0x29, 0x10]); // LDA $220C; AND #$10
-    let vsync_dis = a.branch(0xD0); // BNE done
+    // Call user VSync ($2208) if ($20F5 & $10) != 0 && $2209 < $E0:
+    a.emit(&[0xAD, 0xF5, 0x20, 0x29, 0x10]); // LDA $20F5; AND #$10
+    let vsync_dis = a.branch(0xF0); // BEQ done
     a.emit(&[0xAD, 0x09, 0x22, 0xC9, 0xE0]); // LDA $2209; CMP #$E0
     let vsync_rom = a.branch(0xB0); // BCS done
-    a.emit(&[0x20, 0xF3, 0xE2]); // JSR $E2F3 -> JMP ($2208)
+    a.emit(&[0xA9, 0x00, 0x20, 0xF3, 0xE2]); // LDA #$00; JSR $E2F3 -> JMP ($2208)
     a.patch(no_vd);
     a.patch(vsync_dis);
     a.patch(vsync_rom);
     // Restore VDC register index from $20F7, restore Y/X/A, and RTI:
     a.emit(&[0xAD, 0xF7, 0x20, 0x8D, 0x00, 0x00]); // LDA $20F7; STA $0000
     a.emit(&[0x7A, 0xFA, 0x68, 0x40]); // PLY; PLX; PLA; RTI
-    debug_assert!(a.code.len() <= 0x70);
-    rom[0x0230..0x0230 + a.code.len()].copy_from_slice(&a.code);
+    debug_assert!(a.code.len() <= 0x100);
+    rom[0x0400..0x0400 + a.code.len()].copy_from_slice(&a.code);
 
-    // 5. $E2A0: TIQ handler -> if ($220C & $04) == 0 && $2205 < $E0 { JMP ($2204) } else { ack; RTI }
+    // 5. $E2A0: TIQ handler -> if ($20F5 & $04) != 0 && $2205 < $E0 { JMP ($2204) } else { ack; RTI }
     let mut a = Asm::new();
-    a.emit(&[0x48, 0xAD, 0x0C, 0x22, 0x29, 0x04]);
-    let b1 = a.branch(0xD0);
+    a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x04]);
+    let b1 = a.branch(0xF0);
     a.emit(&[0xAD, 0x05, 0x22, 0xC9, 0xE0]);
     let b2 = a.branch(0xB0);
     a.emit(&[0x68, 0x6C, 0x04, 0x22]);
@@ -225,10 +248,10 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x8D, 0x03, 0x14, 0x68, 0x40]); // STA $1403; PLA; RTI
     rom[0x02A0..0x02A0 + a.code.len()].copy_from_slice(&a.code);
 
-    // 6. $E2C0: NMI handler -> if ($220C & $08) == 0 && $2207 < $E0 { JMP ($2206) } else { RTI }
+    // 6. $E2C0: NMI handler -> if ($20F5 & $08) != 0 && $2207 < $E0 { JMP ($2206) } else { RTI }
     let mut a = Asm::new();
-    a.emit(&[0x48, 0xAD, 0x0C, 0x22, 0x29, 0x08]);
-    let b1 = a.branch(0xD0);
+    a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x08]);
+    let b1 = a.branch(0xF0);
     a.emit(&[0xAD, 0x07, 0x22, 0xC9, 0xE0]);
     let b2 = a.branch(0xB0);
     a.emit(&[0x68, 0x6C, 0x06, 0x22]);
@@ -237,11 +260,16 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x68, 0x40]);
     rom[0x02C0..0x02C0 + a.code.len()].copy_from_slice(&a.code);
 
-    // 7. Public System Card CD-ROM² RAM base bank constant ($FFF5 = $80, read directly by Ys,
-    //    Startling Odyssey, Forgotten Worlds, Ranma 1/2, Wizardry V, etc.) and hardware vectors.
+    // 7. Public System Card RAM base bank constants:
+    //    $FFF4 = $68 (Super CD-ROM² 192 KB RAM first physical bank, $68..=$7F; read directly by
+    //                 Yuu Yuu Hakusho, Nemurenu Yoru, Renny Blaster, etc.)
+    //    $FFF5 = $80 (CD-ROM² 64 KB RAM first physical bank, $80..=$87; read directly by Ys,
+    //                 Startling Odyssey, Forgotten Worlds, Ranma 1/2, Wizardry V, etc.)
+    //    followed by the 6502/HuC6280 hardware vectors.
+    rom[0x1FF4] = 0x68; // Super CD-ROM² RAM first physical bank ($68..=$7F)
     rom[0x1FF5] = 0x80; // CD-ROM² RAM first physical bank ($80..=$87)
     rom[0x1FF6..0x1FF8].copy_from_slice(&0xE210u16.to_le_bytes()); // IRQ2
-    rom[0x1FF8..0x1FFA].copy_from_slice(&0xE230u16.to_le_bytes()); // IRQ1
+    rom[0x1FF8..0x1FFA].copy_from_slice(&0xE400u16.to_le_bytes()); // IRQ1
     rom[0x1FFA..0x1FFC].copy_from_slice(&0xE2A0u16.to_le_bytes()); // TIQ
     rom[0x1FFC..0x1FFE].copy_from_slice(&0xE2C0u16.to_le_bytes()); // NMI
     rom[0x1FFE..0x2000].copy_from_slice(&RESET_STUB.to_le_bytes()); // RESET
@@ -281,7 +309,7 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
 
     // Initialize System Card interrupt vectors ($2200..$220C) to built-in defaults.
     hw.ram[ram::IRQ2_VEC..ram::IRQ2_VEC + 2].copy_from_slice(&0xE210u16.to_le_bytes());
-    hw.ram[ram::IRQ1_VEC..ram::IRQ1_VEC + 2].copy_from_slice(&0xE230u16.to_le_bytes());
+    hw.ram[ram::IRQ1_VEC..ram::IRQ1_VEC + 2].copy_from_slice(&0xE400u16.to_le_bytes());
     hw.ram[ram::TIQ_VEC..ram::TIQ_VEC + 2].copy_from_slice(&0xE2A0u16.to_le_bytes());
     hw.ram[ram::NMI_VEC..ram::NMI_VEC + 2].copy_from_slice(&0xE2C0u16.to_le_bytes());
     hw.ram[ram::VSYNC_VEC..ram::VSYNC_VEC + 2].copy_from_slice(&0xE2F6u16.to_le_bytes());
@@ -295,14 +323,20 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
     hw.vdc.write(3, 0x00);
     hw.ram[zp::VDC_CRL] = 0x08;
     hw.ram[zp::VDC_CRH] = 0x00;
+    hw.ram[zp::IRQ_MASK] = 0x00;
+    hw.ram[zp::VDC_SR] = 0x20;
     hw.ram[zp::VDC_REG] = 0x05;
     hw.ram[0x00E7] = 0x80; // CD-ROM² RAM base bank ($80)
     hw.ram[ram::VSYNC_CNT] = 0x00;
+    hw.ram[ram::VDC_MWR] = 0x00;
+    hw.ram[ram::VDC_DCR] = 0x00;
+    hw.ram[ram::DOT_CLOCK] = 0x00;
     hw.ram[ram::SCR_W_TILES] = 0x20;
     hw.ram[ram::SCR_H_TILES] = 0x1E;
     hw.ram[ram::VDC_SR] = 0x00;
+    hw.ram[ram::SAT_ADR..ram::SAT_ADR + 2].copy_from_slice(&0x1000u16.to_le_bytes());
+    hw.ram[ram::SOFT_RST_VEC..ram::SOFT_RST_VEC + 2].copy_from_slice(&0xE000u16.to_le_bytes());
     hw.ram[ram::CD_RAM_BANK] = 0x80;
-    hw.satb_hi = 0x7F;
     hw.ram[ram::RND_SEED] = 0x5A;
     hw.ram[ram::RND_SEED + 1] = 0xA5;
 
@@ -348,6 +382,76 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.ram[0x1000..0x1800].copy_from_slice(user);
             header.copy_from_slice(user);
         }
+    }
+
+    // Optional Sector 1 IPL boot splash graphic (+0x0D bit 0):
+    // +0x0D:      flags (bit 0 = load & display boot splash screen)
+    // +0x0E..+10: 24-bit big-endian LBA offset (relative to data track start)
+    //             sector +0: 512-byte BG palette -> RAM $3800..$39FF & VCE CRAM 0..255
+    //             sector +1: 1 sector (1024 words) BAT -> VDC VRAM $0000
+    //             sector +2..: tile_sectors sectors -> VDC VRAM tile_vram_addr
+    // +0x11:      tile_sectors count
+    // +0x12..+13: 16-bit little-endian VRAM destination word address for tiles
+    if (header[0x0D] & 0x01) != 0 {
+        let splash_lba = (u32::from(header[0x0E]) << 16)
+            | (u32::from(header[0x0F]) << 8)
+            | u32::from(header[0x10]);
+        let tile_sectors = u32::from(header[0x11]);
+        let tile_vram_addr = u16::from_le_bytes([header[0x12], header[0x13]]);
+
+        // EX_DSPOFF
+        hw.ram[zp::VDC_CRL] &= !0xC0;
+        hw.vdc.write(0, 0x05);
+        hw.vdc.write(2, hw.ram[zp::VDC_CRL]);
+        hw.vdc.write(3, hw.ram[zp::VDC_CRH]);
+
+        // Sector +0: 512-byte palette -> RAM $3800..$39FF and VCE BG CRAM 0..255
+        if hw.cdrom.read_raw_sector(data_track_start + splash_lba, &mut raw) {
+            let pal = &sector_user_data(&raw)[..512];
+            hw.ram[0x1800..0x1A00].copy_from_slice(pal);
+            hw.vce.write(2, 0x00);
+            hw.vce.write(3, 0x00);
+            for &[lo, hi] in pal.as_chunks::<2>().0 {
+                hw.vce.write(4, lo);
+                hw.vce.write(5, hi);
+            }
+        }
+
+        // Sector +1: 1 sector BAT -> VDC VRAM $0000
+        if hw.cdrom.read_raw_sector(data_track_start + splash_lba + 1, &mut raw) {
+            hw.vdc.write(0, 0x00);
+            hw.vdc.write(2, 0x00);
+            hw.vdc.write(3, 0x00);
+            hw.vdc.write(0, 0x02);
+            for &[lo, hi] in sector_user_data(&raw).as_chunks::<2>().0 {
+                hw.vdc.write(2, lo);
+                hw.vdc.write(3, hi);
+            }
+        }
+
+        // Sector +2..: tile_sectors -> VDC VRAM tile_vram_addr
+        if tile_sectors > 0 {
+            hw.vdc.write(0, 0x00);
+            hw.vdc.write(2, (tile_vram_addr & 0xFF) as u8);
+            hw.vdc.write(3, (tile_vram_addr >> 8) as u8);
+            hw.vdc.write(0, 0x02);
+            for s in 0..tile_sectors {
+                if !hw.cdrom.read_raw_sector(data_track_start + splash_lba + 2 + s, &mut raw) {
+                    break;
+                }
+                for &[lo, hi] in sector_user_data(&raw).as_chunks::<2>().0 {
+                    hw.vdc.write(2, lo);
+                    hw.vdc.write(3, hi);
+                }
+            }
+        }
+
+        // EX_BGON
+        hw.ram[zp::VDC_CRL] |= 0x80;
+        hw.vdc.write(0, 0x05);
+        hw.vdc.write(2, hw.ram[zp::VDC_CRL]);
+        hw.vdc.write(3, hw.ram[zp::VDC_CRH]);
+        hw.ram[zp::VDC_REG] = 0x05;
     }
 
     // Parse public PC Engine CD-ROM² IPL header fields:
@@ -528,6 +632,69 @@ fn set_nz(cpu: &mut Huc6280, val: u8) {
     cpu.p = (cpu.p & !(flag::N | flag::Z)) | (val & flag::N) | if val == 0 { flag::Z } else { 0 };
 }
 
+/// Validates the 16-byte `"HUBM"` BRAM header and returns `(free_off, end_off)` in `0..=2048`.
+fn bram_bounds(data: &[u8; 2048]) -> Option<(usize, usize)> {
+    if &data[0..4] != b"HUBM" {
+        return None;
+    }
+    let end_ptr = u16::from_le_bytes([data[4], data[5]]);
+    let free_ptr = u16::from_le_bytes([data[6], data[7]]);
+    if !(0x8010..=0x8800).contains(&end_ptr) || !(0x8010..=end_ptr).contains(&free_ptr) {
+        return None;
+    }
+    Some((usize::from(free_ptr - 0x8000), usize::from(end_ptr - 0x8000)))
+}
+
+/// Computes the standard 16-bit additive BRAM record checksum over `record[4..rec_len]`.
+fn bram_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u16;
+    for &b in bytes {
+        sum = sum.wrapping_add(u16::from(b));
+    }
+    sum
+}
+
+/// Reads a 12-byte BRAM file key (2-byte user ID + 10-byte name) from logical CPU address `addr`.
+fn read_bram_key(cpu: &Huc6280, hw: &mut Hardware, addr: u16) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    for (i, slot) in key.iter_mut().enumerate() {
+        let phys = cpu.map_addr(addr.wrapping_add(i as u16));
+        *slot = hw.read(phys);
+    }
+    key
+}
+
+/// Locates a record matching `key` in BRAM, returning `(record_offset, record_total_len)`.
+fn bram_find(data: &[u8; 2048], free_off: usize, key: &[u8; 12]) -> Option<(usize, usize)> {
+    let mut pos = 16usize;
+    while pos + 16 <= free_off {
+        let rec_len = usize::from(u16::from_le_bytes([data[pos], data[pos + 1]]));
+        if rec_len < 16 || pos + rec_len > free_off {
+            break;
+        }
+        if &data[pos + 4..pos + 16] == key {
+            return Some((pos, rec_len));
+        }
+        pos += rec_len;
+    }
+    None
+}
+
+/// Deletes the record at `(pos, rec_len)` by compacting subsequent records and updating `free_ptr`.
+fn bram_remove_at(data: &mut [u8; 2048], free_off: usize, pos: usize, rec_len: usize) -> usize {
+    let tail_start = pos + rec_len;
+    data.copy_within(tail_start..free_off, pos);
+    let new_free = free_off - rec_len;
+    data[new_free..free_off].fill(0);
+    if new_free + 2 <= data.len() {
+        data[new_free] = 0;
+        data[new_free + 1] = 0;
+    }
+    let free_ptr = 0x8000u16 + new_free as u16;
+    data[6..8].copy_from_slice(&free_ptr.to_le_bytes());
+    new_free
+}
+
 /// Dispatches one System Card 3.0 call (`entry_idx` in `0..NUM_ENTRIES`) atomically and pops the
 /// caller's `JSR` return address (except for `CD_BOOT` and successful `CD_EXEC`, which jump to
 /// loaded code directly).
@@ -546,20 +713,22 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             set_nz(cpu, 0);
         }
         // 2: CD_BASE ($E006)
-        // A = 1 (primary Base 1) or 2 (fallback Base 2).
+        // Base selector: _cl or _bh low bits (1 = primary Base 1 at $2274, 2 = fallback Base 2
+        // at $2277; falls back to A when _cl is 0).
         // _bh bits 7..6 select addressing mode: $00 = LBA (_al:_ah:_bl), $40 = BCD MSF,
         // $80 = BCD track number in _al. Writes resolved 24-bit LBA back into _al:_ah:_bl.
         2 => {
-            let which = cpu.a;
             let al = hw.ram[usize::from(zp::AL & 0x1FFF)];
             let ah = hw.ram[usize::from(zp::AH & 0x1FFF)];
             let bl = hw.ram[usize::from(zp::BL & 0x1FFF)];
             let bh = hw.ram[usize::from(zp::BH & 0x1FFF)];
+            let cl = hw.ram[usize::from(zp::CL & 0x1FFF)];
+            let is_base2 = (cl & 0x03) == 2 || (bh & 0x03) == 2 || (cl == 0 && cpu.a == 2);
             let lba = resolve_cd_play_pos(&hw.cdrom, bh, al, ah, bl);
             let b0 = ((lba >> 16) & 0xFF) as u8;
             let b1 = ((lba >> 8) & 0xFF) as u8;
             let b2 = (lba & 0xFF) as u8;
-            let base = if which == 2 { ram::CD_BASE1 } else { ram::CD_BASE0 };
+            let base = if is_base2 { ram::CD_BASE1 } else { ram::CD_BASE0 };
             hw.ram[base] = b0;
             hw.ram[base + 1] = b1;
             hw.ram[base + 2] = b2;
@@ -609,8 +778,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = res;
             set_nz(cpu, res);
             if res == 0 {
-                // Pop the caller's JSR return address and jump straight to loaded code.
-                cpu.s = cpu.s.wrapping_add(2);
+                // Reset stack pointer to $FF (matches both JSR $E00F and JMP $E00F callers such
+                // as Nemurenu Yoru and Lady Phantom) and jump straight to loaded code.
+                cpu.s = 0xFF;
                 cpu.pc = entry;
                 jumped = true;
             }
@@ -791,6 +961,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                         let phys = cpu.map_addr(bx.wrapping_add(i));
                         hw.write(phys, b);
                     }
+                    let end = bx.wrapping_add(ax);
+                    hw.ram[usize::from(zp::BL & 0x1FFF)] = (end & 0xFF) as u8;
+                    hw.ram[usize::from(zp::BH & 0x1FFF)] = (end >> 8) as u8;
                 }
                 0x02..=0x06 => {
                     let mut bank = hw.ram[usize::from(zp::BL & 0x1FFF)];
@@ -823,6 +996,8 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 }
                 _ => {}
             }
+            hw.ram[usize::from(zp::AL & 0x1FFF)] = 0;
+            hw.ram[usize::from(zp::AH & 0x1FFF)] = 0;
             cpu.a = 0;
             set_nz(cpu, 0);
         }
@@ -927,35 +1102,232 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         // 24: BM_FORMAT ($E048)
         24 => {
             hw.bram.format_default();
+            hw.bram.dirty = true;
             cpu.a = 0;
+            cpu.p &= !(flag::C | flag::I);
             set_nz(cpu, 0);
         }
-        // 25: BM_FREE ($E04B)
+        // 25: BM_FREE ($E04B) — returns usable free bytes in _cx (end - free - 18).
         25 => {
-            let end_ptr = u16::from_le_bytes([hw.bram.data[4], hw.bram.data[5]]);
-            let free_ptr = u16::from_le_bytes([hw.bram.data[6], hw.bram.data[7]]);
-            let free_bytes = end_ptr.saturating_sub(free_ptr);
-            hw.ram[usize::from(zp::CL & 0x1FFF)] = (free_bytes & 0xFF) as u8;
-            hw.ram[usize::from(zp::CH & 0x1FFF)] = (free_bytes >> 8) as u8;
-            cpu.a = 0;
-            set_nz(cpu, 0);
+            cpu.p &= !flag::I;
+            if let Some((free_off, end_off)) = bram_bounds(&hw.bram.data) {
+                let usable = end_off.saturating_sub(free_off).saturating_sub(18) as u16;
+                hw.ram[usize::from(zp::CL & 0x1FFF)] = (usable & 0xFF) as u8;
+                hw.ram[usize::from(zp::CH & 0x1FFF)] = (usable >> 8) as u8;
+                cpu.a = 0;
+                cpu.x = 0xFF;
+                cpu.p |= flag::C;
+                set_nz(cpu, 0);
+            } else {
+                hw.ram[usize::from(zp::CL & 0x1FFF)] = 0;
+                hw.ram[usize::from(zp::CH & 0x1FFF)] = 0;
+                cpu.a = 2; // Unformatted
+                cpu.p |= flag::C;
+                set_nz(cpu, 2);
+            }
         }
-        // 26: BM_READ ($E04E)
+        // 26: BM_READ ($E04E) — _ax = 12-byte key ptr, _bx = dest ptr, _cx = len, _dx = offset
         26 => {
-            // File not found (error 1) when save entry doesn't exist yet.
-            cpu.a = 1;
-            set_nz(cpu, 1);
+            cpu.p &= !flag::I;
+            let key_addr = read16_zp(hw, zp::AL);
+            let dst_addr = read16_zp(hw, zp::BL);
+            let req_len = usize::from(read16_zp(hw, zp::CL));
+            let offset = usize::from(read16_zp(hw, zp::DL));
+            let key = read_bram_key(cpu, hw, key_addr);
+            match bram_bounds(&hw.bram.data) {
+                None => {
+                    cpu.a = 2; // Unformatted
+                    cpu.p |= flag::C;
+                    set_nz(cpu, 2);
+                }
+                Some((free_off, _)) => match bram_find(&hw.bram.data, free_off, &key) {
+                    None => {
+                        cpu.a = 1; // File not found
+                        cpu.p |= flag::C;
+                        set_nz(cpu, 1);
+                    }
+                    Some((pos, rec_len)) => {
+                        let payload_len = rec_len.saturating_sub(16);
+                        let copy_len = if req_len == 0 {
+                            payload_len.saturating_sub(offset)
+                        } else {
+                            req_len.min(payload_len.saturating_sub(offset))
+                        };
+                        for i in 0..copy_len {
+                            let b = hw.bram.data[pos + 16 + offset + i];
+                            let phys = cpu.map_addr(dst_addr.wrapping_add(i as u16));
+                            hw.write(phys, b);
+                        }
+                        cpu.a = 0;
+                        cpu.x = 1;
+                        cpu.y = (copy_len & 0xFF) as u8;
+                        cpu.p &= !flag::C;
+                        set_nz(cpu, 0);
+                    }
+                },
+            }
         }
-        // 27..=28: BM_WRITE / BM_DELETE
-        27..=28 => {
-            cpu.a = 0;
-            set_nz(cpu, 0);
+        // 27: BM_WRITE ($E051) — _ax = 12-byte key ptr, _bx = src ptr, _cx = len, _dx = offset
+        27 => {
+            cpu.p &= !flag::I;
+            let key_addr = read16_zp(hw, zp::AL);
+            let src_addr = read16_zp(hw, zp::BL);
+            let req_len = usize::from(read16_zp(hw, zp::CL));
+            let offset = usize::from(read16_zp(hw, zp::DL));
+            let key = read_bram_key(cpu, hw, key_addr);
+            match bram_bounds(&hw.bram.data) {
+                None => {
+                    cpu.a = 2; // Unformatted
+                    cpu.p |= flag::C;
+                    set_nz(cpu, 2);
+                }
+                Some((mut free_off, end_off)) => {
+                    let mut payload = vec![0u8; req_len];
+                    for (i, slot) in payload.iter_mut().enumerate() {
+                        let phys = cpu.map_addr(src_addr.wrapping_add(i as u16));
+                        *slot = hw.read(phys);
+                    }
+                    let needed_payload = offset.saturating_add(req_len);
+                    let existing = bram_find(&hw.bram.data, free_off, &key);
+                    if let Some((pos, rec_len)) = existing
+                        && needed_payload <= rec_len.saturating_sub(16)
+                    {
+                        // Overwrite in place and update checksum.
+                        hw.bram.data[pos + 16 + offset..pos + 16 + offset + req_len]
+                            .copy_from_slice(&payload);
+                        let csum = bram_checksum(&hw.bram.data[pos + 4..pos + rec_len]);
+                        hw.bram.data[pos + 2..pos + 4].copy_from_slice(&csum.to_le_bytes());
+                        hw.bram.dirty = true;
+                        cpu.a = 0;
+                        cpu.p &= !flag::C;
+                        set_nz(cpu, 0);
+                    } else {
+                        // Preserve any prefix bytes from an existing shorter record, then replace.
+                        let mut prefix = Vec::new();
+                        if let Some((pos, rec_len)) = existing {
+                            let old_len = rec_len.saturating_sub(16);
+                            if offset > 0 {
+                                let keep = offset.min(old_len);
+                                prefix.extend_from_slice(&hw.bram.data[pos + 16..pos + 16 + keep]);
+                            }
+                            free_off = bram_remove_at(&mut hw.bram.data, free_off, pos, rec_len);
+                        }
+                        let new_rec_len = 16 + needed_payload;
+                        if free_off + new_rec_len + 2 > end_off {
+                            cpu.a = 3; // BRAM full
+                            cpu.p |= flag::C;
+                            set_nz(cpu, 3);
+                        } else {
+                            let pos = free_off;
+                            hw.bram.data[pos..pos + 2]
+                                .copy_from_slice(&(new_rec_len as u16).to_le_bytes());
+                            hw.bram.data[pos + 4..pos + 16].copy_from_slice(&key);
+                            hw.bram.data[pos + 16..pos + new_rec_len].fill(0);
+                            if !prefix.is_empty() {
+                                hw.bram.data[pos + 16..pos + 16 + prefix.len()]
+                                    .copy_from_slice(&prefix);
+                            }
+                            hw.bram.data[pos + 16 + offset..pos + 16 + offset + req_len]
+                                .copy_from_slice(&payload);
+                            let csum = bram_checksum(&hw.bram.data[pos + 4..pos + new_rec_len]);
+                            hw.bram.data[pos + 2..pos + 4].copy_from_slice(&csum.to_le_bytes());
+                            let new_free = pos + new_rec_len;
+                            hw.bram.data[new_free] = 0;
+                            hw.bram.data[new_free + 1] = 0;
+                            let free_ptr = 0x8000u16 + new_free as u16;
+                            hw.bram.data[6..8].copy_from_slice(&free_ptr.to_le_bytes());
+                            hw.bram.dirty = true;
+                            cpu.a = 0;
+                            cpu.p &= !flag::C;
+                            set_nz(cpu, 0);
+                        }
+                    }
+                }
+            }
         }
-        // 29: BM_FILES ($E057) — search/count BRAM entries
+        // 28: BM_DELETE ($E054) — _ax = 12-byte key ptr
+        28 => {
+            cpu.p &= !flag::I;
+            let key_addr = read16_zp(hw, zp::AL);
+            let key = read_bram_key(cpu, hw, key_addr);
+            match bram_bounds(&hw.bram.data) {
+                None => {
+                    cpu.a = 2; // Unformatted
+                    cpu.p |= flag::C;
+                    set_nz(cpu, 2);
+                }
+                Some((free_off, _)) => match bram_find(&hw.bram.data, free_off, &key) {
+                    None => {
+                        cpu.a = 1; // Not found
+                        cpu.p |= flag::C;
+                        set_nz(cpu, 1);
+                    }
+                    Some((pos, rec_len)) => {
+                        bram_remove_at(&mut hw.bram.data, free_off, pos, rec_len);
+                        hw.bram.dirty = true;
+                        cpu.a = 0;
+                        cpu.p &= !flag::C;
+                        set_nz(cpu, 0);
+                    }
+                },
+            }
+        }
+        // 29: BM_FILES ($E057) — 1-based directory iterator:
+        // Input: _al = 1-based file index, _bx = 14-byte destination buffer (12-byte key + u16 size).
+        // Output: _al = total files in BRAM; A = 0, C = 0 if entry existed, A = 1, C = 1 if past end.
         29 => {
-            hw.ram[usize::from(zp::AL & 0x1FFF)] = 0;
-            cpu.a = 1; // Not found on clean BRAM
-            set_nz(cpu, 1);
+            cpu.p &= !flag::I;
+            let req_idx = hw.ram[usize::from(zp::AL & 0x1FFF)];
+            let dst_addr = read16_zp(hw, zp::BL);
+            match bram_bounds(&hw.bram.data) {
+                None => {
+                    hw.ram[usize::from(zp::AL & 0x1FFF)] = 0;
+                    cpu.a = 2;
+                    cpu.p |= flag::C;
+                    set_nz(cpu, 2);
+                }
+                Some((free_off, _)) => {
+                    let mut total = 0u8;
+                    let mut found_rec: Option<(usize, usize)> = None;
+                    let mut pos = 16usize;
+                    while pos + 16 <= free_off {
+                        let rec_len = usize::from(u16::from_le_bytes([
+                            hw.bram.data[pos],
+                            hw.bram.data[pos + 1],
+                        ]));
+                        if rec_len < 16 || pos + rec_len > free_off {
+                            break;
+                        }
+                        total = total.saturating_add(1);
+                        if total == req_idx {
+                            found_rec = Some((pos, rec_len));
+                        }
+                        pos += rec_len;
+                    }
+                    hw.ram[usize::from(zp::AL & 0x1FFF)] = total;
+                    if let Some((rec_pos, rec_len)) = found_rec {
+                        let key = hw.bram.data[rec_pos + 4..rec_pos + 16].to_vec();
+                        let payload_len = (rec_len.saturating_sub(16) as u16).to_le_bytes();
+                        for (i, &b) in key.iter().enumerate() {
+                            let phys = cpu.map_addr(dst_addr.wrapping_add(i as u16));
+                            hw.write(phys, b);
+                        }
+                        let p12 = cpu.map_addr(dst_addr.wrapping_add(12));
+                        let p13 = cpu.map_addr(dst_addr.wrapping_add(13));
+                        hw.write(p12, payload_len[0]);
+                        hw.write(p13, payload_len[1]);
+                        cpu.a = 0;
+                        cpu.p &= !flag::C;
+                        set_nz(cpu, 0);
+                    } else {
+                        cpu.a = 1; // Not found / past end of directory
+                        cpu.x = 0xFF;
+                        cpu.y = 1;
+                        cpu.p |= flag::C;
+                        set_nz(cpu, 1);
+                    }
+                }
+            }
         }
         // 30: EX_GETVER ($E05A) -> Super System Card v3.00 (preserves A)
         30 => {
@@ -963,7 +1335,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.y = 0;
             set_nz(cpu, 0);
         }
-        // 31: EX_SETVEC ($E05D) — sets vector slot A=0..=5 ($2200..$220B) or A=6 ($220D..$220E).
+        // 31: EX_SETVEC ($E05D) — sets vector slot A=0..=5 ($2200..$220B) or A=6 ($2284..$2285).
         // Does NOT modify $220C (confirmed by forge-firmware boundary observation).
         31 => {
             let slot = match cpu.a {
@@ -984,6 +1356,32 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 }
             }
         }
+        // 32: EX_GETFNT ($E060) — renders Shift-JIS/ASCII glyph _ax into RAM _bx
+        // _dh = 0: 16×16 (32 bytes), _dh = 1: 12×12 (24 bytes).
+        32 => {
+            let code = read16_zp(hw, zp::AL);
+            let dst = read16_zp(hw, zp::BL);
+            let mode = hw.ram[usize::from(zp::DH & 0x1FFF)];
+            let written: u8 = if (mode & 0x01) != 0 {
+                let glyph = font::render_12x12(code);
+                for (i, &b) in glyph.iter().enumerate() {
+                    let phys = cpu.map_addr(dst.wrapping_add(i as u16));
+                    hw.write(phys, b);
+                }
+                24
+            } else {
+                let glyph = font::render_16x16(code);
+                for (i, &b) in glyph.iter().enumerate() {
+                    let phys = cpu.map_addr(dst.wrapping_add(i as u16));
+                    hw.write(phys, b);
+                }
+                32
+            };
+            cpu.a = 0;
+            cpu.y = written;
+            cpu.p |= flag::C;
+            set_nz(cpu, 0);
+        }
         // 33: EX_JOYSNS ($E063)
         33 => {
             poll_joypads(hw);
@@ -1003,10 +1401,17 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = (mwr & 0xFF) as u8;
             set_nz(cpu, cpu.a);
         }
-        // 36: EX_DOTMOD ($E06C)
+        // 36: EX_DOTMOD ($E06C) — updates MWR bits 3..0 (VDC VRAM/CG access width) in $2242 & reg $09
         36 => {
-            let ctrl = (hw.vce.control & !0x03) | (cpu.a & 0x03);
-            hw.vce.write(0, ctrl);
+            let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | (cpu.a & 0x0F);
+            hw.ram[ram::VDC_MWR] = mwr_lo;
+            hw.vdc.write(0, 0x09);
+            hw.vdc.write(2, mwr_lo);
+            hw.vdc.write(3, 0x00);
+            hw.ram[zp::VDC_REG] = 0x09;
+            cpu.a = mwr_lo;
+            cpu.y = 0;
+            set_nz(cpu, mwr_lo);
         }
         // 37: EX_SCRMOD ($E06F) — A=dot clock (0..2), X=width in 8px tiles, Y=height in 8px tiles
         37 => {
@@ -1014,32 +1419,71 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             let ctrl = (hw.vce.control & !0x03) | dot;
             hw.vce.write(0, ctrl);
             let hdw = cpu.x.clamp(1, 64) - 1;
-            let vdw = (u16::from(cpu.y.clamp(1, 32)) * 8).saturating_sub(1);
-            let (hsr, hde): (u16, u8) = match dot {
-                0 => (0x0202, 0x04), // 5.37 MHz
-                1 => (0x0302, 0x04), // 7.16 MHz
-                _ => (0x0502, 0x04), // 10.74 MHz
+            let (hsr, hde, dot_mwr): (u16, u8, u8) = match dot {
+                0 => (0x0202, 0x04, 0x00), // 5.37 MHz
+                1 => (0x0302, 0x04, 0x0A), // 7.16 MHz
+                _ => (0x0502, 0x04, 0x0A), // 10.74 MHz
             };
+            let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | dot_mwr;
+            hw.ram[ram::VDC_MWR] = mwr_lo;
+            hw.ram[ram::DOT_CLOCK] = dot;
+            hw.vdc.regs[0x09] = u16::from(mwr_lo);
             hw.vdc.regs[0x0A] = hsr;
             hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
-            hw.vdc.regs[0x0C] = 0x0F02;
-            hw.vdc.regs[0x0D] = vdw;
-            hw.vdc.regs[0x0E] = 0x0003;
-            hw.vdc.write(0, 0x0E);
-            hw.ram[zp::VDC_REG] = 0x0E;
             hw.ram[ram::SCR_W_TILES] = cpu.x;
-            hw.ram[ram::SCR_H_TILES] = cpu.y;
-            cpu.x = hdw;
-            cpu.y = 0;
-            set_nz(cpu, cpu.a);
+            if cpu.y > 0x1E {
+                // Heights above 30 tiles (240 lines) return A=1, C=1 without overwriting $2246
+                // (observed via forge-firmware on Renny Blaster and Shin Megami Tensei).
+                cpu.a = 0x01;
+                cpu.x = hdw;
+                cpu.y = dot_mwr;
+                cpu.p |= flag::C;
+                set_nz(cpu, 0x01);
+            } else {
+                let vdw = (u16::from(cpu.y.max(1)) * 8).saturating_sub(1);
+                hw.vdc.regs[0x0C] = 0x0F02;
+                hw.vdc.regs[0x0D] = vdw;
+                hw.vdc.regs[0x0E] = 0x0003;
+                hw.ram[ram::SCR_H_TILES] = cpu.y;
+                cpu.a = mwr_lo;
+                cpu.x = hdw;
+                cpu.y = dot_mwr;
+                cpu.p &= !flag::C;
+                set_nz(cpu, mwr_lo);
+            }
         }
-        // 38: EX_IMODE ($E072)
+        // 38: EX_IMODE ($E072) — sets VDC VRAM auto-increment (0=+1, 1=+32, 2=+64, 3=+128)
         38 => {
             let cr_hi = (cpu.a & 0x03) << 3;
             hw.ram[zp::VDC_CRH] = cr_hi;
             hw.vdc.write(0, 0x05);
             hw.vdc.write(3, cr_hi);
             hw.ram[zp::VDC_REG] = 0x05;
+            cpu.a = cr_hi;
+            set_nz(cpu, cr_hi);
+        }
+        // 39: EX_VMOD ($E075) — sets vertical VRAM auto-increment from BAT width in $2242
+        39 => {
+            let cr_hi = match (hw.ram[ram::VDC_MWR] >> 4) & 0x03 {
+                0 => 0x08, // 32 tiles wide -> +32
+                1 => 0x10, // 64 tiles wide -> +64
+                _ => 0x18, // 128 tiles wide -> +128
+            };
+            hw.ram[zp::VDC_CRH] = cr_hi;
+            hw.vdc.write(0, 0x05);
+            hw.vdc.write(3, cr_hi);
+            hw.ram[zp::VDC_REG] = 0x05;
+            cpu.a = cr_hi;
+            set_nz(cpu, cr_hi);
+        }
+        // 40: EX_HMOD ($E078) — sets horizontal (+1) VRAM auto-increment
+        40 => {
+            hw.ram[zp::VDC_CRH] = 0x00;
+            hw.vdc.write(0, 0x05);
+            hw.vdc.write(3, 0x00);
+            hw.ram[zp::VDC_REG] = 0x05;
+            cpu.a = 0x00;
+            set_nz(cpu, 0);
         }
         // 42: EX_RCRON ($E07E)
         42 => {
@@ -1107,30 +1551,34 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.ram[zp::VDC_CRL] &= !((cr::BB | cr::SB) as u8);
             hw.vdc.regs[0x05] = (hw.vdc.regs[0x05] & 0xFF00) | u16::from(hw.ram[zp::VDC_CRL]);
         }
-        // 52: EX_DMAMOD ($E09C)
+        // 52: EX_DMAMOD ($E09C) — writes DCR to VDC reg $0F and shadows it in $2243
         52 => {
+            let dcr_val = cpu.a & 0x1F;
+            hw.ram[ram::VDC_DCR] = dcr_val;
             hw.vdc.write(0, 0x0F);
-            hw.vdc.write(2, cpu.a & 0x1F);
+            hw.vdc.write(2, dcr_val);
             hw.vdc.write(3, 0x00);
             hw.ram[zp::VDC_REG] = 0x0F;
+            cpu.a = dcr_val;
+            set_nz(cpu, dcr_val);
         }
-        // 53: EX_SPRDMA ($E09F) — initiates VRAM->SATB DMA from satb_hi << 8
+        // 53: EX_SPRDMA ($E09F) — initiates VRAM->SATB DMA from SAT_ADR ($2214..$2215)
         53 => {
-            let hi = hw.satb_hi;
+            let sat_lo = hw.ram[ram::SAT_ADR];
+            let sat_hi = hw.ram[ram::SAT_ADR + 1];
             hw.vdc.write(0, 0x13);
-            hw.vdc.write(2, 0x00);
-            hw.vdc.write(3, hi);
+            hw.vdc.write(2, sat_lo);
+            hw.vdc.write(3, sat_hi);
             hw.ram[zp::VDC_REG] = 0x13;
             if (hw.vdc.regs[0x0F] & dcr::DSR) == 0 {
                 hw.vdc.satb_pending = true;
             }
-            cpu.a = hi;
-            set_nz(cpu, hi);
+            cpu.a = sat_hi;
+            set_nz(cpu, sat_hi);
         }
-        // 54: EX_SATCLR ($E0A2) — clears 256 words of SATB at (A << 8) and records satb_hi
+        // 54: EX_SATCLR ($E0A2) — clears 256 words of SATB at SAT_ADR ($2214..$2215)
         54 => {
-            let base = u16::from(cpu.a) << 8;
-            hw.satb_hi = cpu.a;
+            let base = u16::from_le_bytes([hw.ram[ram::SAT_ADR], hw.ram[ram::SAT_ADR + 1]]);
             for i in 0..256u16 {
                 hw.vdc.vram[usize::from(base.wrapping_add(i) & 0x7FFF)] = 0;
             }
@@ -1140,12 +1588,44 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.x = 0x00;
             set_nz(cpu, 0);
         }
+        // 55: EX_SPRPUT ($E0A5) — writes 4-word sprite at $2217..=$221E into SATB[$2216]
+        // If A != 0, resets sprite index $2216 to 0 first.
+        55 => {
+            if cpu.a != 0 {
+                hw.ram[ram::SPR_IDX] = 0;
+            }
+            let idx = hw.ram[ram::SPR_IDX];
+            if idx < 64 {
+                let sat_base = u16::from_le_bytes([hw.ram[ram::SAT_ADR], hw.ram[ram::SAT_ADR + 1]]);
+                let dst = sat_base.wrapping_add(u16::from(idx) * 4);
+                hw.vdc.write(0, 0x00); // MAWR
+                hw.vdc.write(2, (dst & 0xFF) as u8);
+                hw.vdc.write(3, (dst >> 8) as u8);
+                hw.vdc.write(0, 0x02); // VWR
+                hw.ram[zp::VDC_REG] = 0x02;
+                for w in 0..4 {
+                    let lo = hw.ram[ram::SPR_BUF + w * 2];
+                    let hi = hw.ram[ram::SPR_BUF + w * 2 + 1];
+                    hw.vdc.write(2, lo);
+                    hw.vdc.write(3, hi);
+                }
+                hw.ram[ram::SPR_IDX] = idx + 1;
+                cpu.a = 0x11;
+                cpu.p |= flag::C;
+                set_nz(cpu, 0x11);
+            } else {
+                cpu.a = 0x00;
+                cpu.p &= !flag::C;
+                set_nz(cpu, 0);
+            }
+        }
         // 56: EX_SETRCR ($E0A8) — RCR = (X << 8) | A
         56 => {
             hw.vdc.write(0, 0x06);
             hw.vdc.write(2, cpu.a);
             hw.vdc.write(3, cpu.x & 0x03);
             hw.ram[zp::VDC_REG] = 0x06;
+            set_nz(cpu, cpu.a);
         }
         // 57: EX_SETRED ($E0AB) — MARR = (X << 8) | A, select VRR
         57 => {
@@ -1253,31 +1733,77 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         // 72: PSG_BIOS ($E0D8) — System Card 3.0 PSG sound driver control
         72 => {
             let func = hw.ram[usize::from(zp::DH & 0x1FFF)];
+            let al = hw.ram[usize::from(zp::AL & 0x1FFF)];
+            let ah = hw.ram[usize::from(zp::AH & 0x1FFF)];
             match func {
                 0 => {
-                    // PSG_ON: enable 120 Hz TIQ timer for sound driver tick.
-                    cpu.timer.reload = 0x3A;
-                    cpu.timer.counter = 0x3A;
-                    cpu.timer.enabled = true;
-                    cpu.irq_disable &= !0x04;
+                    // PSG_ON: _al = 0 -> TIQ timer (120 Hz), _al = 1 -> VSync/IRQ1 driven (no TIQ).
+                    hw.ram[0x00E7] = 0x80 | (al & 0x01);
+                    if al == 0 {
+                        cpu.timer.reload = 0x3A;
+                        cpu.timer.counter = 0x3A;
+                        cpu.timer.enabled = true;
+                        cpu.irq_disable &= !0x04;
+                    } else {
+                        cpu.timer.enabled = false;
+                    }
                     cpu.a = 1;
+                    set_nz(cpu, 1);
                 }
                 1 => {
                     // PSG_OFF: stop timer.
                     cpu.timer.enabled = false;
+                    hw.ram[0x00E7] &= !0x01;
                     cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                2 => {
+                    // PSG_INIT: clear PSG driver workspace ($22D4..=$22EA), set Carry.
+                    hw.ram[0x02D4..=0x02EA].fill(0);
+                    cpu.p |= flag::C;
+                    set_nz(cpu, cpu.a);
+                }
+                3 => {
+                    // PSG_BANK: record data banks in $22EB/$22EC, return A = _ah.
+                    hw.ram[0x02EB] = al;
+                    hw.ram[0x02EC] = ah;
+                    cpu.a = ah;
+                    set_nz(cpu, ah);
+                }
+                4..=9 => {
+                    // PSG_TRACK ($04) -> $22D0/$22D1, PSG_WAVE ($05) -> $22D2/$22D3,
+                    // PSG_ENV ($06) -> $22D5/$22D6, PSG_FM ($07) -> $22D7/$22D8,
+                    // PSG_PE ($08) -> $22D9/$22DA, PSG_PC ($09) -> $22DB/$22DC.
+                    let off = match func {
+                        4 => 0x02D0,
+                        5 => 0x02D2,
+                        6 => 0x02D5,
+                        7 => 0x02D7,
+                        8 => 0x02D9,
+                        _ => 0x02DB,
+                    };
+                    hw.ram[off] = al;
+                    hw.ram[off + 1] = ah;
+                    cpu.a = ah;
+                    set_nz(cpu, ah);
+                }
+                0x0C | 0x0D => {
+                    // PSG_MSTAT ($0C) / PSG_SSTAT ($0D): return 0 (no active PSG playback).
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
                 }
                 _ => {
                     cpu.a = 0;
+                    set_nz(cpu, 0);
                 }
             }
-            set_nz(cpu, cpu.a);
         }
-        // 74: EX_MEMOPEN ($E0DE) -> Super CD-ROM² 192 KB RAM ($68..$80, Carry clear)
+        // 74: EX_MEMOPEN ($E0DE) -> Super CD-ROM² 192 KB RAM ($68..$80):
+        // Sets A=$68, X=$03, preserves Y, Carry clear (confirmed on Sapphire, Doukyuusei,
+        // Bakuden, Patlabor, Shin Megami Tensei, and Yuna HuVIDEO).
         74 => {
             cpu.a = 0x68;
-            cpu.x = 0x80;
-            cpu.y = 0x00;
+            cpu.x = 0x03;
             cpu.p &= !flag::C;
             set_nz(cpu, 0x68);
         }
@@ -1286,10 +1812,12 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0x00;
             cpu.x = 0xFF;
             cpu.y = 0x00;
+            cpu.p |= flag::V | flag::C;
             set_nz(cpu, 0);
         }
-        // 76 (internal $E14C): VBlank System Card color palette queue ($221F..$2225).
-        // Observed via forge-firmware on Tengai Makyou / The Manhole / Sailor Moon:
+        // 76: EX_COLORCMD ($E0E4, also invoked by VBlank IRQ1): System Card VCE color palette
+        // queue ($221F..$2225). Observed via forge-firmware on Tengai Makyou, Lord of Wars,
+        // Might and Magic III, and The Pro Yakyuu:
         // $221F = 1 (VCE -> RAM) or 2 (RAM -> VCE); $2220/$2221 = bgc_ptr, $2222 = bgc_len (x16),
         // $2223/$2224 = sprc_ptr, $2225 = sprc_len (x16). Cleared to 0 after transfer.
         76 => {
@@ -1356,6 +1884,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 _ => {}
             }
             hw.ram[ram::COLOR_CMD] = 0;
+            cpu.a = 0;
+            cpu.p |= flag::C;
+            set_nz(cpu, 0);
         }
         // Other helper entries return 0 cleanly.
         _ => {

@@ -86,8 +86,6 @@ pub(crate) struct Hardware {
     pub(crate) psg_synced: u32,
     /// Extra CPU wait-state cycles accrued on VDC/VCE access.
     pub(crate) stall_cycles: u32,
-    /// Last SATB VRAM page high byte set by `EX_SATCLR` (defaults to `$7F` -> `$7F00`).
-    pub(crate) satb_hi: u8,
     /// When true, skip framebuffer and audio sample writes (for headless speed/core checks).
     pub(crate) headless: bool,
     /// Developer-only: when true, record data reads from firmware banks (`$00..=$1F`).
@@ -378,7 +376,6 @@ impl Console {
             frame_master: 0,
             psg_synced: 0,
             stall_cycles: 0,
-            satb_hi: 0x7F,
             headless: false,
             watch_reads: false,
             watched_reads: Vec::new(),
@@ -762,7 +759,6 @@ impl Console {
             frame_master: self.hw.frame_master,
             psg_synced: self.hw.psg_synced,
             stall_cycles: self.hw.stall_cycles,
-            satb_hi: self.hw.satb_hi,
             headless: self.hw.headless,
             watch_reads: false,
             watched_reads: Vec::new(),

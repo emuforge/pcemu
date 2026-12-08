@@ -29,14 +29,14 @@ What works today, and what does not. `ROADMAP.md` says what comes next.
 ## Known gaps
 
 - **System Card 3.0 built-in PSG sequencer (`PSG_BIOS` / `PSG_DRIVE`):** The
-  120 Hz TIQ timer is driven so games waiting on `PSG_ON` do not stall, but the
-  full MML/driver playback engine is not implemented yet (games with their own
-  PSG drivers or CD-DA/ADPCM audio play sound normally).
-- **System Card BRAM file routines (`BM_READ` / `BM_WRITE` / `BM_DELETE` /
-  `BM_FILES`):** `BM_FORMAT` and `BM_FREE` operate on the live `"HUBM"` 2 KB
-  BRAM buffer; full linked-record file read/write/delete is planned next.
-- **System Card font routine (`EX_GETFNT`):** Not yet backed by an open-source
-  8×8 / 16×16 glyph table.
+  120 Hz TIQ timer, bank/table pointers, and status queries are implemented so
+  games using `PSG_BIOS` run cleanly, but the built-in MML playback synthesis
+  engine is not implemented yet (games with their own PSG drivers or CD-DA /
+  ADPCM audio play sound normally).
+- **CD-ROM² `CD_READ` multi-frame latency timing:** Built-in `CD_READ` currently
+  completes immediately rather than pacing across frames; a small number of
+  titles whose custom `IRQ1` handlers expect VBlank ticks during initial disc
+  loads depend on paced transfers.
 - **PC Engine Mouse:** Planned.
 - **Real silicon measurements:** The owner does not currently have a flash cart
   or hardware debug interface for their PC Engine, so edge-case timing has not
