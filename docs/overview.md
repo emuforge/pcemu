@@ -2,8 +2,9 @@
 
 pcemu plays PC Engine / TurboGrafx-16, SuperGrafx, and CD-ROM² / Super CD-ROM² /
 Arcade Card games from HuCard images (`.pce`, `.sgx`, `.zip`) and optical disc
-images (`.cue`/`.bin`, `.chd`, `.zip`), with its own System Card replacement so
-no proprietary BIOS file is required. [Status](status.md) says how far along it is.
+images (`.cue`/`.bin`, `.chd`, `.zip`), with its own open-source System Card 3.0
+replacement so no proprietary BIOS file is required. [Status](status.md) says
+how far along it is.
 
 ## Where it comes from
 
@@ -18,6 +19,9 @@ this possible. [The credits](../ATTRIBUTION.md) and
 ## What we added
 
 - **Pure-Rust HuC6280, VDC, VCE, VPC, PSG, and CD-ROM² core**, built from
-  scratch under MPL-2.0 with deterministic stepping and versioned savestates.
-- **Built-in System Card replacement** for CD-ROM² / Super CD-ROM² / Arcade Card
-  games, requiring only the game disc.
+  scratch under MPL-2.0 with deterministic stepping and versioned savestates
+  ([Architecture](architecture.md)).
+- **Built-in Super System Card 3.0 replacement** for CD-ROM², Super CD-ROM², and
+  Arcade Card discs, including a `"HUBM"` 2 KB BRAM filesystem, Sector 1 IPL
+  splash loader, and original bitmap font renderer for `EX_GETFNT`, requiring
+  only the game disc ([System Card replacement](hw/system-card.md)).

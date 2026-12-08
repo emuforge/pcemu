@@ -19,16 +19,18 @@ TurboGrafx-16, SuperGrafx, and CD-ROM² / Super CD-ROM² / Arcade Card support.
 4. **CD-ROM² / Super CD-ROM² / Arcade Card & System Card 3.0 replacement:**
    SCSI-1 over `forge-disc` (`CUE`/`BIN`, `CHD`, `ZIP`), CD-DA, OKI MSM5205
    ADPCM, 64 KB + 192 KB + 2 MB Arcade Card RAM, and our open-source built-in
-   System Card 3.0 BIOS replacement.
+   Super System Card 3.0 replacement (77-entry `$E000–$E0E6` jump table,
+   `$FFF4`/`$FFF5` RAM base constants, `$20F5` VSync/HSync interrupt dispatch,
+   Sector 1 IPL splash loader, full `"HUBM"` 2 KB BRAM filesystem, and original
+   16×16 / 12×12 `EX_GETFNT` font rendering).
 
 ## Next
 
 5. **Full compatibility sweep:** Publish the initial HuCard, SuperGrafx, and
    CD-ROM² compatibility database to `pcemu-compatibility` and emuforge.org.
-6. **System Card 3.0 completeness:** Full `"HUBM"` BRAM file management
-   (`BM_READ`/`BM_WRITE`/`BM_DELETE`/`BM_FILES`), built-in `PSG_BIOS` music
-   driver playback, open-source `EX_GETFNT` font rendering, and long `AD_CPLAY`
-   streaming.
+6. **System Card 3.0 audio & timing:** Built-in `PSG_BIOS` MML sequencer
+   synthesis, continuous >64 KB `AD_CPLAY` streaming, and paced multi-frame
+   `CD_READ` timing for custom `IRQ1` loaders.
 7. **Accuracy & peripherals:** Per-cycle VDC/CPU bus wait states, fine-grained
    mid-scanline RCR/scroll effects, PC Engine Mouse support, and real-hardware
    verification once a flash cart / debug interface is available.
