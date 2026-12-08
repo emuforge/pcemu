@@ -1,0 +1,17 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+  release:
+    needs: emulator
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: emuforge/forge/.github/workflows/emulator-release.yml@main

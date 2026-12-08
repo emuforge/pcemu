@@ -1,0 +1,16 @@
+[package]
+name = "pce-huc6280"
+description = "Hudson Soft HuC6280 CPU (65C02 superset, MPR MMU, timer, IRQ controller) for pcemu."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-state.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=pcemu
+Comment=PC Engine / TurboGrafx-16, SuperGrafx and CD-ROM2 emulator
+Exec=pcemu %f
+Icon=pcemu
+Terminal=false
+Categories=Game;Emulator;

@@ -1,0 +1,590 @@
+//! Hudson Soft HuC6280 microprocessor core.
+//!
+//! Written from public HuC6280 / WDC 65C02 hardware documentation and verified against
+//! `SingleStepTests/huc6280` (MIT). Includes the 8-bank MPR memory management unit,
+//! high/low clock speed switching (7.16 MHz / 1.79 MHz), internal 7-bit countdown timer,
+//! and IRQ2/IRQ1/TIQ interrupt controller.
+#![forbid(unsafe_code)]
+
+mod execute;
+mod state;
+
+/// Status register (`P`) flag masks.
+pub mod flag {
+    /// Carry flag (bit 0).
+    pub const C: u8 = 0x01;
+    /// Zero flag (bit 1).
+    pub const Z: u8 = 0x02;
+    /// IRQ disable flag (bit 2).
+    pub const I: u8 = 0x04;
+    /// Decimal mode flag (bit 3).
+    pub const D: u8 = 0x08;
+    /// Break flag (bit 4; pushed as 1 by `PHP`/`BRK`, 0 by hardware interrupts).
+    pub const B: u8 = 0x10;
+    /// Memory operation (`T`) flag (bit 5; causes `ORA`/`AND`/`EOR`/`ADC` to target `ZP[X]`).
+    pub const T: u8 = 0x20;
+    /// Overflow flag (bit 6).
+    pub const V: u8 = 0x40;
+    /// Negative flag (bit 7).
+    pub const N: u8 = 0x80;
+}
+
+/// Interrupt line bit masks matching `$1402` / `$1403`.
+pub mod irq {
+    /// External IRQ2 (CD-ROM² / expansion), vector `$FFF6`.
+    pub const IRQ2: u8 = 0x01;
+    /// External IRQ1 (HuC6270 VDC), vector `$FFF8`.
+    pub const IRQ1: u8 = 0x02;
+    /// Internal Timer IRQ, vector `$FFFA`.
+    pub const TIQ: u8 = 0x04;
+}
+
+/// Vector addresses in logical page `$E000..=$FFFF` (`MPR[7]`).
+pub mod vector {
+    /// IRQ2 / `BRK` vector.
+    pub const IRQ2: u16 = 0xFFF6;
+    /// IRQ1 (VDC) vector.
+    pub const IRQ1: u16 = 0xFFF8;
+    /// Timer IRQ vector.
+    pub const TIQ: u16 = 0xFFFA;
+    /// Non-maskable interrupt vector.
+    pub const NMI: u16 = 0xFFFC;
+    /// Reset vector.
+    pub const RESET: u16 = 0xFFFE;
+}
+
+/// Master clock cycles (21.47727 MHz) per CPU cycle in high-speed mode (7.159 MHz).
+pub const MASTER_PER_HIGH_CYCLE: u32 = 3;
+/// Master clock cycles (21.47727 MHz) per CPU cycle in low-speed mode (1.790 MHz).
+pub const MASTER_PER_LOW_CYCLE: u32 = 12;
+/// Master clock cycles per internal timer tick (1024 ticks of 7.159 MHz = 3072 master cycles).
+pub const MASTER_PER_TIMER_TICK: u32 = 3072;
+
+/// Memory and peripheral bus seen by the HuC6280.
+///
+/// The CPU translates 16-bit logical addresses through its 8 MPR registers into 21-bit
+/// physical addresses (`0x00_0000..=0x1F_FFFF`) before calling [`Bus::read`] or [`Bus::write`].
+pub trait Bus {
+    /// Read one byte from a 21-bit physical address (`0x00_0000..=0x1F_FFFF`).
+    fn read(&mut self, phys: u32) -> u8;
+
+    /// Write one byte to a 21-bit physical address (`0x00_0000..=0x1F_FFFF`).
+    fn write(&mut self, phys: u32, val: u8);
+
+    /// Direct VDC port write used by `ST0` (`port = 0`), `ST1` (`port = 2`), and `ST2` (`port = 3`).
+    ///
+    /// On real hardware these instructions bypass MPR translation and assert the VDC chip-select
+    /// directly (equivalent to writing physical `$1FE000`, `$1FE002`, or `$1FE003`).
+    fn write_vdc(&mut self, port: u8, val: u8) {
+        self.write(0x1FE000 | u32::from(port), val);
+    }
+
+    /// Optional hook invoked on internal/dummy bus cycles (used by cycle-level test harnesses).
+    #[inline(always)]
+    fn dummy_read(&mut self, _phys: u32) {}
+
+    /// Extra CPU cycles stalled by hardware (e.g. VDC/VCE wait states or DMA halt) since last query.
+    #[inline(always)]
+    fn take_stall_cycles(&mut self) -> u32 {
+        0
+    }
+
+    /// External IRQ lines currently asserted: bit 0 = [`irq::IRQ2`], bit 1 = [`irq::IRQ1`].
+    #[inline(always)]
+    fn irq_lines(&self) -> u8 {
+        0
+    }
+}
+
+/// Internal 7-bit countdown timer (`$0C00`–`$0C01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timer {
+    /// Reload latch written to `$0C00` (0..=127).
+    pub reload: u8,
+    /// Current countdown value (0..=127).
+    pub counter: u8,
+    /// Enabled bit written to `$0C01` bit 0.
+    pub enabled: bool,
+    /// Master cycles remaining until the next counter decrement (1..=3072).
+    pub prescaler: u32,
+}
+
+impl Default for Timer {
+    fn default() -> Self {
+        Self { reload: 0, counter: 0, enabled: false, prescaler: MASTER_PER_TIMER_TICK }
+    }
+}
+
+/// Complete architectural state of a Hudson Soft HuC6280 CPU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Huc6280 {
+    /// Accumulator.
+    pub a: u8,
+    /// X index register.
+    pub x: u8,
+    /// Y index register.
+    pub y: u8,
+    /// Stack pointer (indexes `$2100..=$21FF` via `MPR[1]`).
+    pub s: u8,
+    /// Processor status flags (`NVTBDIZC`).
+    pub p: u8,
+    /// Program counter.
+    pub pc: u16,
+    /// Eight 8-bit Memory Paging Registers mapping 8 KB logical pages to 21-bit physical banks.
+    pub mpr: [u8; 8],
+    /// Last non-zero MPR value latched by `TAM`/`TMA` (returned by `TMA #$00`).
+    pub mpr_latch: u8,
+    /// Clock speed mode: `false` = low speed (1.79 MHz), `true` = high speed (7.16 MHz).
+    pub high_speed: bool,
+    /// Internal timer state (`$0C00`–`$0C01`).
+    pub timer: Timer,
+    /// IRQ disable mask (`$1402` bits 0..=2: 1 = disabled).
+    pub irq_disable: u8,
+    /// Internal timer IRQ pending latch (`$1403` bit 2).
+    pub tiq_pending: bool,
+    /// Shared I/O data buffer for timer (`$0C00-$0FFF`) and IRQ (`$1400-$17FF`) reads/writes.
+    pub io_buffer: u8,
+    /// Pending edge-triggered NMI latch.
+    pub nmi_pending: bool,
+    /// One-instruction delay for IRQ recognition after `CLI` / `SEI` / `PLP` when needed.
+    pub prev_irq_inhibit: bool,
+    /// When `true`, physical bank `$FF` offsets `$0800..=$17FF` handle internal HuC6280 I/O
+    /// (`$0C00..=$0FFF` timer, `$1400..=$17FF` IRQ, and the shared I/O latch).
+    /// Left `false` for flat-RAM single-step CPU tests.
+    pub internal_io: bool,
+}
+
+impl Default for Huc6280 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Huc6280 {
+    /// Creates a HuC6280 in its power-on state prior to reset vector fetch.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            a: 0,
+            x: 0,
+            y: 0,
+            s: 0,
+            p: flag::I,
+            pc: 0,
+            mpr: [0xFF, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            mpr_latch: 0,
+            high_speed: false,
+            timer: Timer::default(),
+            irq_disable: 0,
+            tiq_pending: false,
+            io_buffer: 0,
+            nmi_pending: false,
+            prev_irq_inhibit: true,
+            internal_io: false,
+        }
+    }
+
+    /// Resets the CPU and loads `PC` from the reset vector (`$FFFE`–`$FFFF` in bank `0x00`).
+    pub fn reset<B: Bus>(&mut self, bus: &mut B) {
+        self.a = 0;
+        self.x = 0;
+        self.y = 0;
+        self.s = 0xFF;
+        self.p = flag::I;
+        // Hardware reset sets MPR7 = 0x00 (bank 0 ROM) and leaves the rest cleared;
+        // boot ROM/HuCard initializes MPR0..MPR6 before accessing I/O or RAM.
+        self.mpr = [0x00; 8];
+        self.mpr_latch = 0;
+        self.high_speed = false;
+        self.timer = Timer::default();
+        self.irq_disable = 0;
+        self.tiq_pending = false;
+        self.io_buffer = 0;
+        self.nmi_pending = false;
+        self.prev_irq_inhibit = true;
+
+        let lo = self.read_logical(bus, vector::RESET);
+        let hi = self.read_logical(bus, vector::RESET.wrapping_add(1));
+        self.pc = u16::from_le_bytes([lo, hi]);
+    }
+
+    /// Translates a 16-bit logical address to a 21-bit physical address using `MPR`.
+    #[inline(always)]
+    #[must_use]
+    pub fn map_addr(&self, logical: u16) -> u32 {
+        let bank = self.mpr[usize::from(logical >> 13)];
+        (u32::from(bank) << 13) | u32::from(logical & 0x1FFF)
+    }
+
+    /// Reads one byte from a 16-bit logical address via `MPR`.
+    #[inline(always)]
+    pub fn read_logical<B: Bus>(&mut self, bus: &mut B, logical: u16) -> u8 {
+        let phys = self.map_addr(logical);
+        if self.internal_io && (phys >> 13) == 0xFF {
+            let off = (phys & 0x1FFF) as u16;
+            match off {
+                0x0800..=0x0BFF => return self.io_buffer,
+                0x0C00..=0x0FFF => return self.read_timer(),
+                0x1400..=0x17FF => return self.read_irq(bus.irq_lines(), off),
+                _ => {}
+            }
+        }
+        bus.read(phys)
+    }
+
+    /// Writes one byte to a 16-bit logical address via `MPR`.
+    #[inline(always)]
+    pub fn write_logical<B: Bus>(&mut self, bus: &mut B, logical: u16, val: u8) {
+        let phys = self.map_addr(logical);
+        if self.internal_io && (phys >> 13) == 0xFF {
+            let off = (phys & 0x1FFF) as u16;
+            match off {
+                0x0800..=0x0BFF => {
+                    self.io_buffer = val;
+                    bus.write(phys, val);
+                    return;
+                }
+                0x0C00..=0x0FFF => {
+                    self.write_timer(off, val);
+                    return;
+                }
+                0x1000..=0x13FF => {
+                    self.io_buffer = val;
+                    bus.write(phys, val);
+                    return;
+                }
+                0x1400..=0x17FF => {
+                    self.write_irq(off, val);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        bus.write(phys, val);
+    }
+
+    /// Master clock cycles per CPU cycle at the current clock speed.
+    #[inline(always)]
+    #[must_use]
+    pub fn master_per_cycle(&self) -> u32 {
+        if self.high_speed { MASTER_PER_HIGH_CYCLE } else { MASTER_PER_LOW_CYCLE }
+    }
+
+    /// Reads the internal timer register (`$0C00`–`$0FFF`, mirrored every 2 bytes).
+    pub fn read_timer(&mut self) -> u8 {
+        let val = (self.timer.counter & 0x7F) | (self.io_buffer & 0x80);
+        self.io_buffer = val;
+        val
+    }
+
+    /// Writes the internal timer registers (`$0C00`–`$0FFF`, bit 0 selects reload vs control).
+    pub fn write_timer(&mut self, addr: u16, val: u8) {
+        self.io_buffer = val;
+        if addr & 1 == 0 {
+            self.timer.reload = val & 0x7F;
+        } else {
+            let enable = val & 1 != 0;
+            if enable && !self.timer.enabled {
+                self.timer.counter = self.timer.reload;
+                self.timer.prescaler = MASTER_PER_TIMER_TICK;
+            }
+            self.timer.enabled = enable;
+        }
+    }
+
+    /// Reads the internal IRQ registers (`$1400`–`$17FF`, bits 0..=1 select register).
+    pub fn read_irq(&mut self, external_irqs: u8, addr: u16) -> u8 {
+        let val = match addr & 3 {
+            2 => (self.irq_disable & 0x07) | (self.io_buffer & 0xF8),
+            3 => {
+                let pending = (external_irqs & (irq::IRQ2 | irq::IRQ1))
+                    | if self.tiq_pending { irq::TIQ } else { 0 };
+                pending | (self.io_buffer & 0xF8)
+            }
+            _ => self.io_buffer,
+        };
+        self.io_buffer = val;
+        val
+    }
+
+    /// Writes the internal IRQ registers (`$1400`–`$17FF`, bits 0..=1 select register).
+    pub fn write_irq(&mut self, addr: u16, val: u8) {
+        self.io_buffer = val;
+        match addr & 3 {
+            2 => self.irq_disable = val & 0x07,
+            3 => self.tiq_pending = false,
+            _ => {}
+        }
+    }
+
+    /// Advances the internal timer by `master_cycles` ticks of the 21.47727 MHz master clock.
+    pub fn tick_timer(&mut self, master_cycles: u32) {
+        if !self.timer.enabled {
+            return;
+        }
+        let mut rem = master_cycles;
+        while rem >= self.timer.prescaler {
+            rem -= self.timer.prescaler;
+            self.timer.prescaler = MASTER_PER_TIMER_TICK;
+            if self.timer.counter == 0 {
+                self.timer.counter = self.timer.reload;
+                self.tiq_pending = true;
+            } else {
+                self.timer.counter -= 1;
+            }
+        }
+        self.timer.prescaler -= rem;
+    }
+
+    /// Master cycles until the internal timer could next assert `TIQ`, or `u32::MAX` if disabled.
+    #[inline(always)]
+    #[must_use]
+    pub fn next_timer_event(&self) -> u32 {
+        if !self.timer.enabled {
+            return u32::MAX;
+        }
+        self.timer.prescaler + u32::from(self.timer.counter) * MASTER_PER_TIMER_TICK
+    }
+
+    /// Executes one instruction (or services a pending NMI/IRQ) and returns the elapsed
+    /// **master clock cycles** (21.47727 MHz), advancing the internal timer by that amount.
+    pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        let (cpu_cycles, master_per) = self.step_raw(bus);
+        let stall = bus.take_stall_cycles();
+        let master = (cpu_cycles + stall) * master_per;
+        self.tick_timer(master);
+        master
+    }
+
+    /// Executes a single opcode at `PC` without checking interrupts or advancing the timer,
+    /// returning the CPU cycle count. Used by single-step instruction tests.
+    pub fn step_instruction<B: Bus>(&mut self, bus: &mut B) -> u32 {
+        self.execute_one(bus).0
+    }
+
+    /// Checks for pending interrupts and either dispatches an interrupt (8 cycles) or runs
+    /// the next instruction, returning `(cpu_cycles, master_cycles_per_cpu_cycle)`.
+    fn step_raw<B: Bus>(&mut self, bus: &mut B) -> (u32, u32) {
+        let master_per = self.master_per_cycle();
+        if self.nmi_pending {
+            self.nmi_pending = false;
+            let cycles = self.service_interrupt(bus, vector::NMI);
+            self.prev_irq_inhibit = true;
+            return (cycles, master_per);
+        }
+        // HuC6280 / 65C02 samples the I flag BEFORE the previous instruction's CLI/SEI/PLP
+        // takes effect (1-instruction delay), so `CLI; LDA $0000` executes `LDA $0000` before
+        // servicing a pending IRQ1.
+        let irq_inhibit = self.prev_irq_inhibit;
+        if !irq_inhibit {
+            let pending = ((bus.irq_lines() & (irq::IRQ2 | irq::IRQ1))
+                | if self.tiq_pending { irq::TIQ } else { 0 })
+                & !self.irq_disable;
+            if pending != 0 {
+                let vec = if pending & irq::TIQ != 0 {
+                    vector::TIQ
+                } else if pending & irq::IRQ1 != 0 {
+                    vector::IRQ1
+                } else {
+                    vector::IRQ2
+                };
+                let cycles = self.service_interrupt(bus, vec);
+                self.prev_irq_inhibit = true;
+                return (cycles, master_per);
+            }
+        }
+        let prev_i = (self.p & flag::I) != 0;
+        let (cycles, opcode) = self.execute_one(bus);
+        // CLI ($58), SEI ($78), and PLP ($28) delay their effect on IRQ recognition by one
+        // instruction; RTI ($40) and all other instructions take effect immediately.
+        self.prev_irq_inhibit = match opcode {
+            0x28 | 0x58 | 0x78 => prev_i,
+            _ => (self.p & flag::I) != 0,
+        };
+        (cycles, master_per)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use forge_state::{StateIo, Stateful};
+
+    use super::*;
+
+    struct TestBus {
+        mem: Vec<u8>,
+        vdc_writes: Vec<(u8, u8)>,
+        irqs: u8,
+    }
+
+    impl TestBus {
+        fn new() -> Self {
+            Self { mem: vec![0; 0x20_0000], vdc_writes: Vec::new(), irqs: 0 }
+        }
+    }
+
+    impl Bus for TestBus {
+        fn read(&mut self, phys: u32) -> u8 {
+            self.mem[(phys & 0x1F_FFFF) as usize]
+        }
+
+        fn write(&mut self, phys: u32, val: u8) {
+            self.mem[(phys & 0x1F_FFFF) as usize] = val;
+        }
+
+        fn write_vdc(&mut self, port: u8, val: u8) {
+            self.vdc_writes.push((port, val));
+        }
+
+        fn irq_lines(&self) -> u8 {
+            self.irqs
+        }
+    }
+
+    #[test]
+    fn reset_loads_vector_from_bank_zero_in_low_speed_mode() {
+        let mut bus = TestBus::new();
+        bus.mem[0x1FFE] = 0x34;
+        bus.mem[0x1FFF] = 0xE2;
+        let mut cpu = Huc6280::new();
+        cpu.reset(&mut bus);
+        assert_eq!(cpu.pc, 0xE234);
+        assert!(!cpu.high_speed);
+        assert_eq!(cpu.mpr[7], 0x00);
+        assert_eq!(cpu.p & flag::I, flag::I);
+    }
+
+    #[test]
+    fn timer_ticks_at_3072_master_cycles_and_fires_tiq_on_underflow() {
+        let mut cpu = Huc6280::new();
+        cpu.write_timer(0, 2); // reload = 2 -> fires after 3 ticks (2 -> 1 -> 0 -> underflow)
+        cpu.write_timer(1, 1); // enable
+        assert_eq!(cpu.timer.counter, 2);
+        assert_eq!(cpu.next_timer_event(), 3 * MASTER_PER_TIMER_TICK);
+
+        cpu.tick_timer(3 * MASTER_PER_TIMER_TICK - 1);
+        assert!(!cpu.tiq_pending);
+        cpu.tick_timer(1);
+        assert!(cpu.tiq_pending);
+        assert_eq!(cpu.timer.counter, 2);
+
+        // Reading $1403 reports TIQ; writing $1403 clears it.
+        assert_eq!(cpu.read_irq(0, 3) & irq::TIQ, irq::TIQ);
+        cpu.write_irq(3, 0);
+        assert!(!cpu.tiq_pending);
+    }
+
+    #[test]
+    fn interrupt_priority_prefers_tiq_over_irq1_over_irq2() {
+        let mut bus = TestBus::new();
+        // Vectors in bank 0 (MPR7 = 0):
+        bus.mem[0x1FF6..0x1FF8].copy_from_slice(&0xE200u16.to_le_bytes()); // IRQ2
+        bus.mem[0x1FF8..0x1FFA].copy_from_slice(&0xE100u16.to_le_bytes()); // IRQ1
+        bus.mem[0x1FFA..0x1FFC].copy_from_slice(&0xE000u16.to_le_bytes()); // TIQ
+
+        let mut cpu = Huc6280::new();
+        cpu.mpr[1] = 0xF8;
+        cpu.mpr[7] = 0x00;
+        cpu.s = 0xFF;
+        cpu.p = 0; // I = 0
+        cpu.prev_irq_inhibit = false;
+        cpu.pc = 0xE500;
+        cpu.tiq_pending = true;
+        bus.irqs = irq::IRQ1 | irq::IRQ2;
+
+        // All three pending -> TIQ wins.
+        let master = cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE000);
+        assert_eq!(master, 8 * MASTER_PER_LOW_CYCLE);
+        assert_eq!(cpu.p & flag::I, flag::I);
+
+        // Mask TIQ -> IRQ1 wins.
+        cpu.p = 0;
+        cpu.prev_irq_inhibit = false;
+        cpu.irq_disable = irq::TIQ;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE100);
+
+        // Mask TIQ and IRQ1 -> IRQ2 wins.
+        cpu.p = 0;
+        cpu.prev_irq_inhibit = false;
+        cpu.irq_disable = irq::TIQ | irq::IRQ1;
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE200);
+    }
+
+    #[test]
+    fn cli_delays_irq_by_one_instruction_so_irq_ack_runs() {
+        let mut bus = TestBus::new();
+        bus.mem[0x1FF8..0x1FFA].copy_from_slice(&0xE100u16.to_le_bytes()); // IRQ1 vector
+        // $E000: CLI ($58), NOP ($EA), NOP ($EA)
+        bus.mem[0x0000..0x0003].copy_from_slice(&[0x58, 0xEA, 0xEA]);
+
+        let mut cpu = Huc6280::new();
+        cpu.mpr[1] = 0xF8;
+        cpu.mpr[7] = 0x00;
+        cpu.s = 0xFF;
+        cpu.p = flag::I;
+        cpu.prev_irq_inhibit = true;
+        cpu.pc = 0xE000;
+        bus.irqs = irq::IRQ1;
+
+        // Step 1 executes CLI (clears P.I, but prev_irq_inhibit only updates AFTER this step).
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE001);
+        assert_eq!(cpu.p & flag::I, 0);
+
+        // Wait: after CLI executes, the NEXT instruction ($E001 NOP) must STILL run before IRQ1!
+        // Let's verify that `CLI; NOP` executes NOP before entering $E100.
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE002);
+
+        // Now IRQ1 fires before $E002.
+        cpu.step(&mut bus);
+        assert_eq!(cpu.pc, 0xE100);
+    }
+
+    #[test]
+    fn st0_st1_st2_bypass_mpr_and_write_vdc_ports_directly() {
+        let mut bus = TestBus::new();
+        bus.mem[0x0000..0x0006].copy_from_slice(&[0x03, 0x05, 0x13, 0xAA, 0x23, 0x55]);
+        let mut cpu = Huc6280::new();
+        cpu.mpr = [0x00; 8];
+        cpu.pc = 0x0000;
+        cpu.high_speed = true;
+        assert_eq!(cpu.step(&mut bus), 4 * MASTER_PER_HIGH_CYCLE);
+        assert_eq!(cpu.step(&mut bus), 4 * MASTER_PER_HIGH_CYCLE);
+        assert_eq!(cpu.step(&mut bus), 4 * MASTER_PER_HIGH_CYCLE);
+        assert_eq!(bus.vdc_writes, vec![(0, 0x05), (2, 0xAA), (3, 0x55)]);
+    }
+
+    #[test]
+    fn savestate_roundtrips_all_cpu_fields_and_pins_layout() {
+        let mut cpu = Huc6280::new();
+        cpu.a = 0x12;
+        cpu.x = 0x34;
+        cpu.y = 0x56;
+        cpu.s = 0x78;
+        cpu.p = flag::N | flag::C;
+        cpu.pc = 0xE123;
+        cpu.mpr = [0xFF, 0xF8, 1, 2, 3, 4, 5, 0];
+        cpu.high_speed = true;
+        cpu.write_timer(0, 42);
+        cpu.write_timer(1, 1);
+        cpu.irq_disable = irq::IRQ2;
+
+        let mut io = StateIo::save();
+        cpu.state(&mut io);
+        let bytes = io.into_bytes();
+
+        let mut loaded = Huc6280::new();
+        let mut rd = StateIo::load(bytes);
+        loaded.state(&mut rd);
+        assert!(rd.failed().is_none());
+        assert_eq!(loaded, cpu);
+
+        let mut probe = StateIo::probe();
+        cpu.state(&mut probe);
+        assert!(!probe.shape().is_empty());
+    }
+}

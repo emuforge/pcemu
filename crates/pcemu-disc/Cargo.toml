@@ -1,0 +1,17 @@
+[package]
+name = "pcemu-disc"
+description = "Adapts forge-disc for pcemu-core so apps and the lab can open CUE/BIN, CHD, and ZIP CD images."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+forge-disc.workspace = true
+pcemu-core = { path = "../pcemu-core" }
+
+[lints]
+workspace = true

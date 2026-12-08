@@ -1,0 +1,26 @@
+[package]
+name = "pcemu-dev"
+description = "Developer runner for pcemu: verify, core, reload, run, shot, wav, and firmware comparison."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# For developers only, off by default and in no build that is published: watches a developer's own
+# Super System Card 3.0 dump at its boundary via forge-firmware (guides/firmware.md).
+firmware = ["dep:forge-firmware"]
+
+[dependencies]
+forge-app.workspace = true
+forge-disc.workspace = true
+pcemu-core = { path = "../../crates/pcemu-core" }
+pcemu-disc = { path = "../../crates/pcemu-disc" }
+pce-huc6280 = { path = "../../crates/pce-huc6280" }
+forge-firmware = { workspace = true, optional = true }
