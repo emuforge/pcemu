@@ -512,6 +512,36 @@ impl Huc6280 {
     /// prefetch (`Bus::program_ahead`) and bit-exact wait-loop skipping. Calls
     /// [`Bus::advance_master`] in lockstep so lazy peripherals (such as the PSG) see exact times.
     pub fn run_budget<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
+        self.run_budget_inner::<false, _, _>(bus, budget, 0, |_, _, _| None)
+    }
+
+    /// Like [`Huc6280::run_budget`], but invokes `on_trap` before executing whenever `trap_max_phys`
+    /// is non-zero and the physical address of `PC` is `<= trap_max_phys`. If `on_trap` returns
+    /// `Some(master_cycles)`, the trap replaces instruction execution and advances the budget by
+    /// that many master cycles (used for built-in CD System Card entry stubs).
+    pub fn run_budget_with_trap<B: Bus, F>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        trap_max_phys: u32,
+        on_trap: F,
+    ) -> u32
+    where
+        F: FnMut(&mut Self, &mut B, u32) -> Option<u32>,
+    {
+        self.run_budget_inner::<true, _, _>(bus, budget, trap_max_phys, on_trap)
+    }
+
+    fn run_budget_inner<const HAS_TRAP: bool, B: Bus, F>(
+        &mut self,
+        bus: &mut B,
+        budget: u32,
+        trap_max_phys: u32,
+        mut on_trap: F,
+    ) -> u32
+    where
+        F: FnMut(&mut Self, &mut B, u32) -> Option<u32>,
+    {
         let mut spent = 0u32;
         let mut stirred = true;
         let mut last_sig = u64::MAX;
@@ -520,6 +550,17 @@ impl Huc6280 {
         while spent < budget {
             let old_pc = self.pc;
             let phys = self.map_addr(old_pc);
+            if HAS_TRAP
+                && trap_max_phys != 0
+                && phys <= trap_max_phys
+                && let Some(ran) = on_trap(self, bus, phys)
+            {
+                spent += ran;
+                bus.advance_master(ran);
+                stirred = true;
+                last_sig = u64::MAX;
+                continue;
+            }
             let (cpu_cycles, master_per, opcode) = if let Some(&bytes) = bus.program_ahead(phys) {
                 let mut ahead = Ahead { bus, at: old_pc, bytes, stirred: &mut stirred };
                 self.step_raw(&mut ahead)
@@ -879,5 +920,69 @@ mod tests {
             assert_eq!(c2, c1, "prescaler={prescaler}");
             assert_eq!(b2.mem[0x1F_0000..0x1F_0200], b1.mem[0x1F_0000..0x1F_0200]);
         }
+    }
+
+    #[test]
+    fn run_budget_with_trap_intercepts_low_phys_stubs_and_resumes_execution() {
+        struct FlatBus {
+            mem: Vec<u8>,
+            master: u32,
+        }
+        impl Bus for FlatBus {
+            fn read(&mut self, phys: u32) -> u8 {
+                self.mem[(phys as usize) & (self.mem.len() - 1)]
+            }
+            fn write(&mut self, phys: u32, val: u8) {
+                let len = self.mem.len();
+                self.mem[(phys as usize) & (len - 1)] = val;
+            }
+            fn program_ahead(&self, phys: u32) -> Option<&[u8; 4]> {
+                let idx = (phys as usize) & (self.mem.len() - 1);
+                if (idx & 0x1FFF) > 0x2000 - 4 {
+                    return None;
+                }
+                self.mem.get(idx..)?.first_chunk()
+            }
+            fn read_is_pure(&self, _phys: u32) -> bool {
+                true
+            }
+            fn advance_master(&mut self, delta: u32) {
+                self.master += delta;
+            }
+        }
+
+        // $E300: JSR $E100 (stub trap); INX; BRA -2 (spin)
+        let mut bus = FlatBus { mem: vec![0xEA; 0x20_0000], master: 0 };
+        bus.mem[0x0300..0x0306].copy_from_slice(&[0x20, 0x00, 0xE1, 0xE8, 0x80, 0xFE]);
+
+        let mut cpu = Huc6280::new();
+        cpu.mpr = [0xFF, 0xF8, 0, 0, 0, 0, 0, 0];
+        cpu.pc = 0xE300;
+        cpu.s = 0xFF;
+        cpu.high_speed = true;
+
+        let mut traps = 0u32;
+        let spent = cpu.run_budget_with_trap(&mut bus, 200, 0x0200, |cpu, bus, phys| {
+            if phys == 0x0100 {
+                traps += 1;
+                cpu.a = 0x42;
+                // Simulate RTS from stub: pop return address + 1.
+                cpu.s = cpu.s.wrapping_add(1);
+                let lo = bus.read(0x1F_0100 | cpu.s as u32) as u16;
+                cpu.s = cpu.s.wrapping_add(1);
+                let hi = bus.read(0x1F_0100 | cpu.s as u32) as u16;
+                cpu.pc = ((hi << 8) | lo).wrapping_add(1);
+                Some(18)
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(traps, 1);
+        assert_eq!(cpu.a, 0x42);
+        assert_eq!(cpu.x, 1);
+        assert_eq!(cpu.pc, 0xE304);
+        assert!(spent >= 200);
+        assert_eq!(bus.master, spent);
     }
 }
