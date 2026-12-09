@@ -94,6 +94,145 @@ pub trait Bus {
     fn irq_lines(&self) -> u8 {
         0
     }
+
+    /// Four contiguous bytes starting at 21-bit physical address `phys` when they reside in one
+    /// bank of pure memory (ROM or RAM) with no read side effects.
+    #[inline(always)]
+    fn program_ahead(&self, _phys: u32) -> Option<&[u8; 4]> {
+        None
+    }
+
+    /// Returns `true` if reading `phys` has no hardware side effects and returns stable memory
+    /// (ROM or RAM) until written by the CPU. Used for bit-exact wait-loop skipping.
+    #[inline(always)]
+    fn read_is_pure(&self, _phys: u32) -> bool {
+        false
+    }
+
+    /// Advances the host console's master-clock timestamp by `delta` cycles (used for lazy device
+    /// catch-up such as PSG writes during [`Huc6280::run_budget`]).
+    #[inline(always)]
+    fn advance_master(&mut self, _delta: u32) {}
+}
+
+/// Internal bus adapter enabling zero-overhead instruction-stream prefetch and wait-loop tracking
+/// inside [`Huc6280::run_budget`] without changing the public [`Bus`] trait.
+pub(crate) trait ExecBus: Sized {
+    fn read(&mut self, phys: u32) -> u8;
+    fn write(&mut self, phys: u32, val: u8);
+    fn write_vdc(&mut self, port: u8, val: u8);
+    fn irq_lines(&self) -> u8;
+
+    #[inline(always)]
+    fn fetch_byte(&mut self, cpu: &mut Huc6280) -> u8 {
+        let val = cpu.read_logical_exec(self, cpu.pc);
+        cpu.pc = cpu.pc.wrapping_add(1);
+        val
+    }
+
+    #[inline(always)]
+    fn mark_stirred(&mut self) {}
+}
+
+struct Direct<'a, B>(&'a mut B);
+
+impl<B: Bus> ExecBus for Direct<'_, B> {
+    #[inline(always)]
+    fn read(&mut self, phys: u32) -> u8 {
+        self.0.read(phys)
+    }
+    #[inline(always)]
+    fn write(&mut self, phys: u32, val: u8) {
+        self.0.write(phys, val);
+    }
+    #[inline(always)]
+    fn write_vdc(&mut self, port: u8, val: u8) {
+        self.0.write_vdc(port, val);
+    }
+    #[inline(always)]
+    fn irq_lines(&self) -> u8 {
+        self.0.irq_lines()
+    }
+}
+
+struct Ahead<'a, B> {
+    bus: &'a mut B,
+    at: u16,
+    bytes: [u8; 4],
+    stirred: &'a mut bool,
+}
+
+impl<B: Bus> ExecBus for Ahead<'_, B> {
+    #[inline(always)]
+    fn read(&mut self, phys: u32) -> u8 {
+        if !self.bus.read_is_pure(phys) {
+            *self.stirred = true;
+        }
+        self.bus.read(phys)
+    }
+    #[inline(always)]
+    fn write(&mut self, phys: u32, val: u8) {
+        *self.stirred = true;
+        self.bus.write(phys, val);
+    }
+    #[inline(always)]
+    fn write_vdc(&mut self, port: u8, val: u8) {
+        *self.stirred = true;
+        self.bus.write_vdc(port, val);
+    }
+    #[inline(always)]
+    fn irq_lines(&self) -> u8 {
+        self.bus.irq_lines()
+    }
+    #[inline(always)]
+    fn fetch_byte(&mut self, cpu: &mut Huc6280) -> u8 {
+        let d = cpu.pc.wrapping_sub(self.at);
+        if d < 4 {
+            cpu.pc = cpu.pc.wrapping_add(1);
+            self.bytes[usize::from(d)]
+        } else {
+            let val = cpu.read_logical_exec(self, cpu.pc);
+            cpu.pc = cpu.pc.wrapping_add(1);
+            val
+        }
+    }
+    #[inline(always)]
+    fn mark_stirred(&mut self) {
+        *self.stirred = true;
+    }
+}
+
+struct Tracked<'a, B> {
+    bus: &'a mut B,
+    stirred: &'a mut bool,
+}
+
+impl<B: Bus> ExecBus for Tracked<'_, B> {
+    #[inline(always)]
+    fn read(&mut self, phys: u32) -> u8 {
+        if !self.bus.read_is_pure(phys) {
+            *self.stirred = true;
+        }
+        self.bus.read(phys)
+    }
+    #[inline(always)]
+    fn write(&mut self, phys: u32, val: u8) {
+        *self.stirred = true;
+        self.bus.write(phys, val);
+    }
+    #[inline(always)]
+    fn write_vdc(&mut self, port: u8, val: u8) {
+        *self.stirred = true;
+        self.bus.write_vdc(port, val);
+    }
+    #[inline(always)]
+    fn irq_lines(&self) -> u8 {
+        self.bus.irq_lines()
+    }
+    #[inline(always)]
+    fn mark_stirred(&mut self) {
+        *self.stirred = true;
+    }
 }
 
 /// Internal 7-bit countdown timer (`$0C00`–`$0C01`).
@@ -219,8 +358,14 @@ impl Huc6280 {
     /// Reads one byte from a 16-bit logical address via `MPR`.
     #[inline(always)]
     pub fn read_logical<B: Bus>(&mut self, bus: &mut B, logical: u16) -> u8 {
+        self.read_logical_exec(&mut Direct(bus), logical)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_logical_exec<B: ExecBus>(&mut self, bus: &mut B, logical: u16) -> u8 {
         let phys = self.map_addr(logical);
         if self.internal_io && (phys >> 13) == 0xFF {
+            bus.mark_stirred();
             let off = (phys & 0x1FFF) as u16;
             match off {
                 0x0800..=0x0BFF => return self.io_buffer,
@@ -235,6 +380,12 @@ impl Huc6280 {
     /// Writes one byte to a 16-bit logical address via `MPR`.
     #[inline(always)]
     pub fn write_logical<B: Bus>(&mut self, bus: &mut B, logical: u16, val: u8) {
+        self.write_logical_exec(&mut Direct(bus), logical, val);
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_logical_exec<B: ExecBus>(&mut self, bus: &mut B, logical: u16, val: u8) {
+        bus.mark_stirred();
         let phys = self.map_addr(logical);
         if self.internal_io && (phys >> 13) == 0xFF {
             let off = (phys & 0x1FFF) as u16;
@@ -348,29 +499,100 @@ impl Huc6280 {
 
     /// Executes one instruction (or services a pending NMI/IRQ) and returns the elapsed
     /// **master clock cycles** (21.47727 MHz), advancing the internal timer by that amount.
+    #[inline(always)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        let (cpu_cycles, master_per) = self.step_raw(bus);
+        let (cpu_cycles, master_per, _) = self.step_raw(&mut Direct(bus));
         let stall = bus.take_stall_cycles();
         let master = (cpu_cycles + stall) * master_per;
         self.tick_timer(master);
         master
     }
 
+    /// Runs instructions until at least `budget` master cycles have elapsed, using instruction
+    /// prefetch (`Bus::program_ahead`) and bit-exact wait-loop skipping. Calls
+    /// [`Bus::advance_master`] in lockstep so lazy peripherals (such as the PSG) see exact times.
+    pub fn run_budget<B: Bus>(&mut self, bus: &mut B, budget: u32) -> u32 {
+        let mut spent = 0u32;
+        let mut stirred = true;
+        let mut last_sig = u64::MAX;
+        let mut last_spent = 0u32;
+
+        while spent < budget {
+            let old_pc = self.pc;
+            let phys = self.map_addr(old_pc);
+            let (cpu_cycles, master_per, opcode) = if let Some(&bytes) = bus.program_ahead(phys) {
+                let mut ahead = Ahead { bus, at: old_pc, bytes, stirred: &mut stirred };
+                self.step_raw(&mut ahead)
+            } else {
+                self.step_slow(bus, &mut stirred)
+            };
+            let stall = bus.take_stall_cycles();
+            let master = (cpu_cycles + stall) * master_per;
+            spent += master;
+            bus.advance_master(master);
+            self.tick_timer(master);
+
+            if matches!(
+                opcode,
+                None | Some(0x00 | 0x28 | 0x40 | 0x43 | 0x53 | 0x54 | 0x58 | 0x78 | 0xD4)
+            ) {
+                stirred = true;
+            }
+            if self.pc <= old_pc {
+                let irq_ready = !self.prev_irq_inhibit
+                    && (((bus.irq_lines() & (irq::IRQ2 | irq::IRQ1))
+                        | if self.tiq_pending { irq::TIQ } else { 0 })
+                        & !self.irq_disable)
+                        != 0;
+                if !stirred && !self.nmi_pending && !irq_ready {
+                    let regs = u32::from_le_bytes([self.a, self.x, self.y, self.s]);
+                    let sig =
+                        (u64::from(regs) << 24) | (u64::from(self.p) << 16) | u64::from(self.pc);
+                    if sig == last_sig && spent < budget {
+                        let loop_master = spent - last_spent;
+                        let limit = (budget - spent).min(self.next_timer_event());
+                        let skip = limit.saturating_sub(1) / loop_master;
+                        if skip > 0 {
+                            let advance = skip * loop_master;
+                            spent += advance;
+                            bus.advance_master(advance);
+                            self.tick_timer(advance);
+                        }
+                    }
+                    last_sig = sig;
+                    last_spent = spent;
+                } else {
+                    last_sig = u64::MAX;
+                }
+                stirred = false;
+            }
+        }
+        spent
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_slow<B: Bus>(&mut self, bus: &mut B, stirred: &mut bool) -> (u32, u32, Option<u8>) {
+        let mut tracked = Tracked { bus, stirred };
+        self.step_raw(&mut tracked)
+    }
+
     /// Executes a single opcode at `PC` without checking interrupts or advancing the timer,
     /// returning the CPU cycle count. Used by single-step instruction tests.
     pub fn step_instruction<B: Bus>(&mut self, bus: &mut B) -> u32 {
-        self.execute_one(bus).0
+        self.execute_one(&mut Direct(bus)).0
     }
 
     /// Checks for pending interrupts and either dispatches an interrupt (8 cycles) or runs
-    /// the next instruction, returning `(cpu_cycles, master_cycles_per_cpu_cycle)`.
-    fn step_raw<B: Bus>(&mut self, bus: &mut B) -> (u32, u32) {
+    /// the next instruction, returning `(cpu_cycles, master_cycles_per_cpu_cycle, opcode)`.
+    #[inline(always)]
+    fn step_raw<B: ExecBus>(&mut self, bus: &mut B) -> (u32, u32, Option<u8>) {
         let master_per = self.master_per_cycle();
         if self.nmi_pending {
             self.nmi_pending = false;
             let cycles = self.service_interrupt(bus, vector::NMI);
             self.prev_irq_inhibit = true;
-            return (cycles, master_per);
+            return (cycles, master_per, None);
         }
         // HuC6280 / 65C02 samples the I flag BEFORE the previous instruction's CLI/SEI/PLP
         // takes effect (1-instruction delay), so `CLI; LDA $0000` executes `LDA $0000` before
@@ -390,7 +612,7 @@ impl Huc6280 {
                 };
                 let cycles = self.service_interrupt(bus, vec);
                 self.prev_irq_inhibit = true;
-                return (cycles, master_per);
+                return (cycles, master_per, None);
             }
         }
         let prev_i = (self.p & flag::I) != 0;
@@ -401,7 +623,7 @@ impl Huc6280 {
             0x28 | 0x58 | 0x78 => prev_i,
             _ => (self.p & flag::I) != 0,
         };
-        (cycles, master_per)
+        (cycles, master_per, Some(opcode))
     }
 }
 
@@ -586,5 +808,76 @@ mod tests {
         let mut probe = StateIo::probe();
         cpu.state(&mut probe);
         assert!(!probe.shape().is_empty());
+    }
+
+    #[test]
+    fn run_budget_wait_loop_skipping_matches_single_step_across_timer_irq() {
+        struct PureBus {
+            mem: Vec<u8>,
+            master: u32,
+        }
+        impl Bus for PureBus {
+            fn read(&mut self, phys: u32) -> u8 {
+                self.mem[(phys as usize) & (self.mem.len() - 1)]
+            }
+            fn write(&mut self, phys: u32, val: u8) {
+                let len = self.mem.len();
+                self.mem[(phys as usize) & (len - 1)] = val;
+            }
+            fn program_ahead(&self, phys: u32) -> Option<&[u8; 4]> {
+                let idx = (phys as usize) & (self.mem.len() - 1);
+                if (idx & 0x1FFF) > 0x2000 - 4 {
+                    return None;
+                }
+                self.mem.get(idx..)?.first_chunk()
+            }
+            fn read_is_pure(&self, _phys: u32) -> bool {
+                true
+            }
+            fn advance_master(&mut self, delta: u32) {
+                self.master += delta;
+            }
+        }
+
+        // Loop at $E000: LDA $2000; BEQ $E000 (4 + 4 = 8 cycles = 24 master cycles).
+        // Timer IRQ handler at $E100 increments $2000 and returns via RTI.
+        let mut bus_a = PureBus { mem: vec![0; 0x20_0000], master: 0 };
+        bus_a.mem[0x0000..0x0005].copy_from_slice(&[0xAD, 0x00, 0x20, 0xF0, 0xFB]);
+        bus_a.mem[0x0005] = 0xEA; // NOP after exit
+        bus_a.mem[0x0100..0x0104].copy_from_slice(&[0xEE, 0x00, 0x20, 0x40]); // INC $2000; RTI
+        bus_a.mem[0x1FFA..0x1FFC].copy_from_slice(&0xE100u16.to_le_bytes());
+
+        let mut cpu_a = Huc6280::new();
+        cpu_a.mpr = [0xFF, 0xF8, 0, 0, 0, 0, 0, 0];
+        cpu_a.pc = 0xE000;
+        cpu_a.p = 0;
+        cpu_a.prev_irq_inhibit = false;
+        cpu_a.high_speed = true;
+        cpu_a.write_timer(0, 0);
+        cpu_a.write_timer(1, 1);
+
+        // Sweep initial prescaler values spanning exact and non-exact multiples of 24.
+        for prescaler in [12u32, 23, 24, 25, 48, 71, 72, 73, 500, 1400] {
+            let mut b1 = PureBus { mem: bus_a.mem.clone(), master: 0 };
+            let mut b2 = PureBus { mem: bus_a.mem.clone(), master: 0 };
+            let mut c1 = cpu_a.clone();
+            let mut c2 = cpu_a.clone();
+            c1.timer.prescaler = prescaler;
+            c2.timer.prescaler = prescaler;
+
+            let budget = 1365;
+            let mut spent1 = 0;
+            while spent1 < budget {
+                let ran = c1.step(&mut b1);
+                spent1 += ran;
+                b1.master += ran;
+            }
+            let spent2 = c2.run_budget(&mut b2, budget);
+
+            assert_eq!(spent2, spent1, "prescaler={prescaler}");
+            assert_eq!(b2.master, b1.master, "prescaler={prescaler}");
+            assert_eq!(c2, c1, "prescaler={prescaler}");
+            assert_eq!(b2.mem[0x1F_0000..0x1F_0200], b1.mem[0x1F_0000..0x1F_0200]);
+        }
     }
 }

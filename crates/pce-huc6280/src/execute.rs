@@ -5,7 +5,7 @@
 //! `TST`, block transfers `TII`/`TDD`/`TIN`/`TIA`/`TAI`, `RMB`/`SMB`/`BBR`/`BBS`), and undefined
 //! NOPs.
 
-use crate::{Bus, Huc6280, flag, vector};
+use crate::{ExecBus, Huc6280, flag, vector};
 
 /// Addressing mode operand value plus cycle cost.
 #[derive(Clone, Copy)]
@@ -34,46 +34,44 @@ enum BlockMode {
 
 impl Huc6280 {
     #[inline(always)]
-    fn fetch<B: Bus>(&mut self, bus: &mut B) -> u8 {
-        let val = self.read_logical(bus, self.pc);
-        self.pc = self.pc.wrapping_add(1);
-        val
+    fn fetch<B: ExecBus>(&mut self, bus: &mut B) -> u8 {
+        bus.fetch_byte(self)
     }
 
     #[inline(always)]
-    fn fetch16<B: Bus>(&mut self, bus: &mut B) -> u16 {
+    fn fetch16<B: ExecBus>(&mut self, bus: &mut B) -> u16 {
         let lo = self.fetch(bus);
         let hi = self.fetch(bus);
         u16::from_le_bytes([lo, hi])
     }
 
     #[inline(always)]
-    fn read_zp<B: Bus>(&mut self, bus: &mut B, zp: u8) -> u8 {
-        self.read_logical(bus, 0x2000 | u16::from(zp))
+    fn read_zp<B: ExecBus>(&mut self, bus: &mut B, zp: u8) -> u8 {
+        self.read_logical_exec(bus, 0x2000 | u16::from(zp))
     }
 
     #[inline(always)]
-    fn write_zp<B: Bus>(&mut self, bus: &mut B, zp: u8, val: u8) {
-        self.write_logical(bus, 0x2000 | u16::from(zp), val);
+    fn write_zp<B: ExecBus>(&mut self, bus: &mut B, zp: u8, val: u8) {
+        self.write_logical_exec(bus, 0x2000 | u16::from(zp), val);
     }
 
     #[inline(always)]
-    fn read_zp16<B: Bus>(&mut self, bus: &mut B, zp: u8) -> u16 {
+    fn read_zp16<B: ExecBus>(&mut self, bus: &mut B, zp: u8) -> u16 {
         let lo = self.read_zp(bus, zp);
         let hi = self.read_zp(bus, zp.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
     }
 
     #[inline(always)]
-    fn push<B: Bus>(&mut self, bus: &mut B, val: u8) {
-        self.write_logical(bus, 0x2100 | u16::from(self.s), val);
+    fn push<B: ExecBus>(&mut self, bus: &mut B, val: u8) {
+        self.write_logical_exec(bus, 0x2100 | u16::from(self.s), val);
         self.s = self.s.wrapping_sub(1);
     }
 
     #[inline(always)]
-    fn pop<B: Bus>(&mut self, bus: &mut B) -> u8 {
+    fn pop<B: ExecBus>(&mut self, bus: &mut B) -> u8 {
         self.s = self.s.wrapping_add(1);
-        self.read_logical(bus, 0x2100 | u16::from(self.s))
+        self.read_logical_exec(bus, 0x2100 | u16::from(self.s))
     }
 
     #[inline(always)]
@@ -83,33 +81,33 @@ impl Huc6280 {
     }
 
     /// Services a hardware interrupt (NMI, TIQ, IRQ1, or IRQ2). Takes 8 CPU cycles.
-    pub(crate) fn service_interrupt<B: Bus>(&mut self, bus: &mut B, vec: u16) -> u32 {
+    pub(crate) fn service_interrupt<B: ExecBus>(&mut self, bus: &mut B, vec: u16) -> u32 {
         let [lo, hi] = self.pc.to_le_bytes();
         self.push(bus, hi);
         self.push(bus, lo);
         // Hardware interrupts push P with B = 0 and T = 0.
         self.push(bus, self.p & !(flag::B | flag::T));
         self.p = (self.p & !(flag::D | flag::T)) | flag::I;
-        let vlo = self.read_logical(bus, vec);
-        let vhi = self.read_logical(bus, vec.wrapping_add(1));
+        let vlo = self.read_logical_exec(bus, vec);
+        let vhi = self.read_logical_exec(bus, vec.wrapping_add(1));
         self.pc = u16::from_le_bytes([vlo, vhi]);
         8
     }
 
     #[inline(always)]
-    fn addr_zp_ind<B: Bus>(&mut self, bus: &mut B) -> u16 {
+    fn addr_zp_ind<B: ExecBus>(&mut self, bus: &mut B) -> u16 {
         let zp = self.fetch(bus);
         self.read_zp16(bus, zp)
     }
 
     #[inline(always)]
-    fn addr_zp_x_ind<B: Bus>(&mut self, bus: &mut B) -> u16 {
+    fn addr_zp_x_ind<B: ExecBus>(&mut self, bus: &mut B) -> u16 {
         let zp = self.fetch(bus).wrapping_add(self.x);
         self.read_zp16(bus, zp)
     }
 
     #[inline(always)]
-    fn addr_zp_ind_y<B: Bus>(&mut self, bus: &mut B) -> u16 {
+    fn addr_zp_ind_y<B: ExecBus>(&mut self, bus: &mut B) -> u16 {
         let zp = self.fetch(bus);
         self.read_zp16(bus, zp).wrapping_add(u16::from(self.y))
     }
@@ -178,7 +176,7 @@ impl Huc6280 {
     }
 
     #[inline(always)]
-    fn do_alu<B: Bus>(&mut self, bus: &mut B, op: AluOp, rhs: u8, t_active: bool) -> u32 {
+    fn do_alu<B: ExecBus>(&mut self, bus: &mut B, op: AluOp, rhs: u8, t_active: bool) -> u32 {
         match op {
             AluOp::Ora => {
                 if t_active {
@@ -247,7 +245,7 @@ impl Huc6280 {
     }
 
     #[inline(always)]
-    fn branch<B: Bus>(&mut self, bus: &mut B, cond: bool) -> u32 {
+    fn branch<B: ExecBus>(&mut self, bus: &mut B, cond: bool) -> u32 {
         let rel = self.fetch(bus) as i8;
         if cond {
             self.pc = self.pc.wrapping_add_signed(i16::from(rel));
@@ -317,7 +315,7 @@ impl Huc6280 {
         val & !self.a
     }
 
-    fn do_block<B: Bus>(&mut self, bus: &mut B, mode: BlockMode) -> u32 {
+    fn do_block<B: ExecBus>(&mut self, bus: &mut B, mode: BlockMode) -> u32 {
         // HuC6280 pushes Y, A, X onto the stack before fetching src, dst, len.
         let (y, a, x) = (self.y, self.a, self.x);
         self.push(bus, y);
@@ -339,8 +337,8 @@ impl Huc6280 {
                 BlockMode::Tia => dst.wrapping_add(alt),
                 _ => dst,
             };
-            let byte = self.read_logical(bus, s_addr);
-            self.write_logical(bus, d_addr, byte);
+            let byte = self.read_logical_exec(bus, s_addr);
+            self.write_logical_exec(bus, d_addr, byte);
 
             match mode {
                 BlockMode::Tii => {
@@ -373,7 +371,8 @@ impl Huc6280 {
     }
 
     /// Executes one HuC6280 instruction and returns `(cpu_cycles, opcode)`.
-    pub(crate) fn execute_one<B: Bus>(&mut self, bus: &mut B) -> (u32, u8) {
+    #[inline(always)]
+    pub(crate) fn execute_one<B: ExecBus>(&mut self, bus: &mut B) -> (u32, u8) {
         let opcode = self.fetch(bus);
         let t_active = (self.p & flag::T) != 0;
         // Every instruction except SET ($F4) clears the T flag.
@@ -391,8 +390,8 @@ impl Huc6280 {
                 self.push(bus, lo);
                 self.push(bus, (self.p & !flag::T) | flag::B);
                 self.p = (self.p & !(flag::D | flag::T)) | flag::I;
-                let vlo = self.read_logical(bus, vector::IRQ2);
-                let vhi = self.read_logical(bus, vector::IRQ2.wrapping_add(1));
+                let vlo = self.read_logical_exec(bus, vector::IRQ2);
+                let vhi = self.read_logical_exec(bus, vector::IRQ2.wrapping_add(1));
                 self.pc = u16::from_le_bytes([vlo, vhi]);
                 8
             }
@@ -482,16 +481,16 @@ impl Huc6280 {
             0x6C => {
                 // JMP (abs) - 65C02/HuC6280 has no page-wrap bug
                 let ptr = self.fetch16(bus);
-                let lo = self.read_logical(bus, ptr);
-                let hi = self.read_logical(bus, ptr.wrapping_add(1));
+                let lo = self.read_logical_exec(bus, ptr);
+                let hi = self.read_logical_exec(bus, ptr.wrapping_add(1));
                 self.pc = u16::from_le_bytes([lo, hi]);
                 7
             }
             0x7C => {
                 // JMP (abs,X)
                 let ptr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let lo = self.read_logical(bus, ptr);
-                let hi = self.read_logical(bus, ptr.wrapping_add(1));
+                let lo = self.read_logical_exec(bus, ptr);
+                let hi = self.read_logical_exec(bus, ptr.wrapping_add(1));
                 self.pc = u16::from_le_bytes([lo, hi]);
                 7
             }
@@ -607,7 +606,7 @@ impl Huc6280 {
             0x93 => {
                 let imm = self.fetch(bus);
                 let addr = self.fetch16(bus);
-                let val = self.read_logical(bus, addr);
+                let val = self.read_logical_exec(bus, addr);
                 self.do_tst(imm, val);
                 8
             }
@@ -621,7 +620,7 @@ impl Huc6280 {
             0xB3 => {
                 let imm = self.fetch(bus);
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let val = self.read_logical(bus, addr);
+                let val = self.read_logical_exec(bus, addr);
                 self.do_tst(imm, val);
                 8
             }
@@ -757,32 +756,32 @@ impl Huc6280 {
             }
             0x0D => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
             0x1D => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
             0x19 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
             0x12 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
             0x01 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
             0x11 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Ora, v, t_active)
             }
 
@@ -803,32 +802,32 @@ impl Huc6280 {
             }
             0x2D => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::And, v, t_active)
             }
             0x3D => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::And, v, t_active)
             }
             0x39 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::And, v, t_active)
             }
             0x32 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::And, v, t_active)
             }
             0x21 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::And, v, t_active)
             }
             0x31 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::And, v, t_active)
             }
 
@@ -849,32 +848,32 @@ impl Huc6280 {
             }
             0x4D => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
             0x5D => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
             0x59 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
             0x52 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
             0x41 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
             0x51 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Eor, v, t_active)
             }
 
@@ -895,32 +894,32 @@ impl Huc6280 {
             }
             0x6D => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
             0x7D => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
             0x79 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
             0x72 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
             0x61 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
             0x71 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Adc, v, t_active)
             }
 
@@ -941,32 +940,32 @@ impl Huc6280 {
             }
             0xED => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
             0xFD => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
             0xF9 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 5 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
             0xF2 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
             0xE1 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
             0xF1 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 7 + self.do_alu(bus, AluOp::Sbc, v, false)
             }
 
@@ -990,37 +989,37 @@ impl Huc6280 {
             }
             0xCD => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 5
             }
             0xDD => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 5
             }
             0xD9 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 5
             }
             0xD2 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 7
             }
             0xC1 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 7
             }
             0xD1 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.a, v);
                 7
             }
@@ -1039,7 +1038,7 @@ impl Huc6280 {
             }
             0xEC => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.x, v);
                 5
             }
@@ -1056,7 +1055,7 @@ impl Huc6280 {
             }
             0xCC => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.cmp(self.y, v);
                 5
             }
@@ -1084,42 +1083,42 @@ impl Huc6280 {
             }
             0xAD => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 5
             }
             0xBD => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 5
             }
             0xB9 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 5
             }
             0xB2 => {
                 let addr = self.addr_zp_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 7
             }
             0xA1 => {
                 let addr = self.addr_zp_x_ind(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 7
             }
             0xB1 => {
                 let addr = self.addr_zp_ind_y(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.a = v;
                 self.set_nz(v);
                 7
@@ -1148,14 +1147,14 @@ impl Huc6280 {
             }
             0xAE => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.x = v;
                 self.set_nz(v);
                 5
             }
             0xBE => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.x = v;
                 self.set_nz(v);
                 5
@@ -1182,14 +1181,14 @@ impl Huc6280 {
             }
             0xAC => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.y = v;
                 self.set_nz(v);
                 5
             }
             0xBC => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.y = v;
                 self.set_nz(v);
                 5
@@ -1208,32 +1207,32 @@ impl Huc6280 {
             }
             0x8D => {
                 let addr = self.fetch16(bus);
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 5
             }
             0x9D => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 5
             }
             0x99 => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.y));
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 5
             }
             0x92 => {
                 let addr = self.addr_zp_ind(bus);
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 7
             }
             0x81 => {
                 let addr = self.addr_zp_x_ind(bus);
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 7
             }
             0x91 => {
                 let addr = self.addr_zp_ind_y(bus);
-                self.write_logical(bus, addr, self.a);
+                self.write_logical_exec(bus, addr, self.a);
                 7
             }
 
@@ -1250,7 +1249,7 @@ impl Huc6280 {
             }
             0x8E => {
                 let addr = self.fetch16(bus);
-                self.write_logical(bus, addr, self.x);
+                self.write_logical_exec(bus, addr, self.x);
                 5
             }
             0x84 => {
@@ -1265,7 +1264,7 @@ impl Huc6280 {
             }
             0x8C => {
                 let addr = self.fetch16(bus);
-                self.write_logical(bus, addr, self.y);
+                self.write_logical_exec(bus, addr, self.y);
                 5
             }
             0x64 => {
@@ -1280,12 +1279,12 @@ impl Huc6280 {
             }
             0x9C => {
                 let addr = self.fetch16(bus);
-                self.write_logical(bus, addr, 0);
+                self.write_logical_exec(bus, addr, 0);
                 5
             }
             0x9E => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                self.write_logical(bus, addr, 0);
+                self.write_logical_exec(bus, addr, 0);
                 5
             }
 
@@ -1310,13 +1309,13 @@ impl Huc6280 {
             }
             0x2C => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.do_bit(v);
                 5
             }
             0x3C => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 self.do_bit(v);
                 5
             }
@@ -1329,9 +1328,9 @@ impl Huc6280 {
             }
             0x0C => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let res = self.do_tsb(v);
-                self.write_logical(bus, addr, res);
+                self.write_logical_exec(bus, addr, res);
                 7
             }
             0x14 => {
@@ -1343,9 +1342,9 @@ impl Huc6280 {
             }
             0x1C => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let res = self.do_trb(v);
-                self.write_logical(bus, addr, res);
+                self.write_logical_exec(bus, addr, res);
                 7
             }
 
@@ -1396,15 +1395,15 @@ impl Huc6280 {
             }
             0xEE => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr).wrapping_add(1);
-                self.write_logical(bus, addr, v);
+                let v = self.read_logical_exec(bus, addr).wrapping_add(1);
+                self.write_logical_exec(bus, addr, v);
                 self.set_nz(v);
                 7
             }
             0xFE => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr).wrapping_add(1);
-                self.write_logical(bus, addr, v);
+                let v = self.read_logical_exec(bus, addr).wrapping_add(1);
+                self.write_logical_exec(bus, addr, v);
                 self.set_nz(v);
                 7
             }
@@ -1424,15 +1423,15 @@ impl Huc6280 {
             }
             0xCE => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr).wrapping_sub(1);
-                self.write_logical(bus, addr, v);
+                let v = self.read_logical_exec(bus, addr).wrapping_sub(1);
+                self.write_logical_exec(bus, addr, v);
                 self.set_nz(v);
                 7
             }
             0xDE => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr).wrapping_sub(1);
-                self.write_logical(bus, addr, v);
+                let v = self.read_logical_exec(bus, addr).wrapping_sub(1);
+                self.write_logical_exec(bus, addr, v);
                 self.set_nz(v);
                 7
             }
@@ -1458,16 +1457,16 @@ impl Huc6280 {
             }
             0x0E => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_asl(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
             0x1E => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_asl(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
 
@@ -1491,16 +1490,16 @@ impl Huc6280 {
             }
             0x4E => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_lsr(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
             0x5E => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_lsr(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
 
@@ -1524,16 +1523,16 @@ impl Huc6280 {
             }
             0x2E => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_rol(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
             0x3E => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_rol(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
 
@@ -1557,16 +1556,16 @@ impl Huc6280 {
             }
             0x6E => {
                 let addr = self.fetch16(bus);
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_ror(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
             0x7E => {
                 let addr = self.fetch16(bus).wrapping_add(u16::from(self.x));
-                let v = self.read_logical(bus, addr);
+                let v = self.read_logical_exec(bus, addr);
                 let r = self.do_ror(v);
-                self.write_logical(bus, addr, r);
+                self.write_logical_exec(bus, addr, r);
                 7
             }
 

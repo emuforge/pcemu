@@ -102,11 +102,15 @@ impl Hardware {
             self.psg_synced = self.frame_master;
         }
     }
-}
 
-impl Bus for Hardware {
     #[inline(always)]
-    fn read(&mut self, phys: u32) -> u8 {
+    fn fast_rom_ok(&self) -> bool {
+        !self.arcade.enabled && !self.cdrom.super_cd && !self.watch_reads
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&mut self, phys: u32) -> u8 {
         let bank = (phys >> 13) as u8;
         let off = (phys & 0x1FFF) as u16;
         match bank {
@@ -128,14 +132,6 @@ impl Bus for Hardware {
                 self.cdrom.cd_ram[idx]
             }
             0xF7 => self.bram.read(off),
-            0xF8..=0xFB => {
-                if self.system == System::SuperGrafx {
-                    let idx = (usize::from(bank - 0xF8) << 13) | usize::from(off);
-                    self.ram[idx]
-                } else {
-                    self.ram[usize::from(off)]
-                }
-            }
             0xFF => match off {
                 0x0000..=0x03FF => {
                     self.stall_cycles += 1;
@@ -169,8 +165,9 @@ impl Bus for Hardware {
         }
     }
 
-    #[inline(always)]
-    fn write(&mut self, phys: u32, val: u8) {
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, phys: u32, val: u8) {
         let bank = (phys >> 13) as u8;
         let off = (phys & 0x1FFF) as u16;
         match bank {
@@ -187,14 +184,6 @@ impl Bus for Hardware {
                 self.cdrom.cd_ram[idx] = val;
             }
             0xF7 => self.bram.write(off, val),
-            0xF8..=0xFB => {
-                if self.system == System::SuperGrafx {
-                    let idx = (usize::from(bank - 0xF8) << 13) | usize::from(off);
-                    self.ram[idx] = val;
-                } else {
-                    self.ram[usize::from(off)] = val;
-                }
-            }
             0xFF => match off {
                 0x0000..=0x03FF => {
                     self.stall_cycles += 1;
@@ -229,6 +218,79 @@ impl Bus for Hardware {
             },
             _ => {}
         }
+    }
+}
+
+impl Bus for Hardware {
+    #[inline(always)]
+    fn read(&mut self, phys: u32) -> u8 {
+        let bank = (phys >> 13) as usize;
+        let off = (phys & 0x1FFF) as usize;
+        if bank < 0x80 && self.fast_rom_ok() {
+            if let Some(byte) = self.hucard.read_bank_fast(bank, off) {
+                return byte;
+            }
+        } else if (0xF8..=0xFB).contains(&bank) {
+            let idx =
+                if self.system == System::SuperGrafx { ((bank - 0xF8) << 13) | off } else { off };
+            return self.ram[idx];
+        }
+        self.read_slow(phys)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, phys: u32, val: u8) {
+        let bank = (phys >> 13) as usize;
+        if (0xF8..=0xFB).contains(&bank) {
+            let off = (phys & 0x1FFF) as usize;
+            let idx =
+                if self.system == System::SuperGrafx { ((bank - 0xF8) << 13) | off } else { off };
+            self.ram[idx] = val;
+            return;
+        }
+        self.write_slow(phys, val);
+    }
+
+    #[inline(always)]
+    fn program_ahead(&self, phys: u32) -> Option<&[u8; 4]> {
+        let bank = (phys >> 13) as usize;
+        let off = (phys & 0x1FFF) as usize;
+        if bank < 0x80 && self.fast_rom_ok() {
+            return self.hucard.bank_ahead(bank, off);
+        }
+        if off > 0x2000 - 4 {
+            return None;
+        }
+        if (0xF8..=0xFB).contains(&bank) {
+            let idx =
+                if self.system == System::SuperGrafx { ((bank - 0xF8) << 13) | off } else { off };
+            return self.ram.get(idx..)?.first_chunk();
+        }
+        if (0x80..=0x87).contains(&bank) && self.cdrom.attached {
+            let idx = ((bank - 0x80) << 13) | off;
+            return self.cdrom.cd_ram.get(idx..)?.first_chunk();
+        }
+        if (0x80..=0xF6).contains(&bank) || (0xFC..=0xFE).contains(&bank) {
+            static OPEN_BUS: [u8; 4] = [0xFF; 4];
+            return Some(&OPEN_BUS);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn read_is_pure(&self, phys: u32) -> bool {
+        let bank = (phys >> 13) as usize;
+        if bank < 0x80 {
+            return self.fast_rom_ok();
+        }
+        (0xF8..=0xFB).contains(&bank)
+            || (0x80..=0xF6).contains(&bank)
+            || (0xFC..=0xFE).contains(&bank)
+    }
+
+    #[inline(always)]
+    fn advance_master(&mut self, delta: u32) {
+        self.frame_master += delta;
     }
 
     #[inline(always)]
@@ -452,9 +514,11 @@ impl Console {
                 self.cycle_debt -= MASTER_PER_SCANLINE;
             } else {
                 let budget = MASTER_PER_SCANLINE - self.cycle_debt;
-                let mut spent = 0u32;
-                while spent < budget {
-                    if self.using_builtin_bios {
+                let spent = if !self.using_builtin_bios {
+                    self.cpu.run_budget(&mut self.hw, budget)
+                } else {
+                    let mut spent = 0u32;
+                    while spent < budget {
                         let phys = self.cpu.map_addr(self.cpu.pc);
                         if phys == syscard::RESET_STUB_PHYS {
                             syscard::boot_disc(&mut self.cpu, &mut self.hw);
@@ -471,11 +535,12 @@ impl Console {
                             self.hw.frame_master += 18;
                             continue;
                         }
+                        let ran = self.cpu.step(&mut self.hw);
+                        spent += ran;
+                        self.hw.frame_master += ran;
                     }
-                    let ran = self.cpu.step(&mut self.hw);
-                    spent += ran;
-                    self.hw.frame_master += ran;
-                }
+                    spent
+                };
                 self.cycle_debt = spent - budget;
             }
 

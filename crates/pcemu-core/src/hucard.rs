@@ -63,6 +63,9 @@ pub struct HuCard {
     pub card_ram: Vec<u8>,
     /// Whether the input file was detected as US bit-swapped.
     pub bit_swapped: bool,
+    /// Precomputed byte offset into `rom` for each 8 KB physical bank `$00..=$7F`, or `usize::MAX`
+    /// when reads must take the slow path (Populous RAM, unmapped SF2 bank, or unaligned ROM).
+    bank_bases: [usize; 128],
 }
 
 impl HuCard {
@@ -95,13 +98,93 @@ impl HuCard {
 
         let card_ram = if mapper == Mapper::Populous { vec![0; 0x8000] } else { Vec::new() };
 
-        Ok(Self { rom, mapper, sf2_bank: 0, card_ram, bit_swapped })
+        let mut card =
+            Self { rom, mapper, sf2_bank: 0, card_ram, bit_swapped, bank_bases: [usize::MAX; 128] };
+        card.rebuild_banks();
+        Ok(card)
+    }
+
+    /// Recomputes the 128-entry 8 KB bank offset table for fast direct ROM reads.
+    pub(crate) fn rebuild_banks(&mut self) {
+        let len = self.rom.len();
+        self.bank_bases.fill(usize::MAX);
+        if len < 0x2000 || !len.is_multiple_of(0x2000) {
+            return;
+        }
+        for (bank, slot) in self.bank_bases.iter_mut().enumerate() {
+            let addr = bank << 13;
+            let off = match self.mapper {
+                Mapper::Rom384K => {
+                    if addr < 0x8_0000 {
+                        addr & 0x3_FFFF
+                    } else {
+                        0x4_0000 + (addr & 0x1_FFFF)
+                    }
+                }
+                Mapper::Rom768K => {
+                    if addr < 0x8_0000 {
+                        addr
+                    } else {
+                        0x8_0000 + (addr & 0x3_FFFF)
+                    }
+                }
+                Mapper::Sf2 => {
+                    if addr < 0x8_0000 {
+                        addr
+                    } else {
+                        let o =
+                            0x8_0000 + usize::from(self.sf2_bank) * 0x8_0000 + (addr & 0x7_FFFF);
+                        if o + 0x2000 <= len { o } else { usize::MAX }
+                    }
+                }
+                Mapper::Populous => {
+                    if (0x8_0000..0x8_8000).contains(&addr) {
+                        usize::MAX
+                    } else {
+                        addr % len
+                    }
+                }
+                Mapper::Standard => {
+                    if len.is_power_of_two() {
+                        addr & (len - 1)
+                    } else {
+                        addr % len
+                    }
+                }
+            };
+            if off != usize::MAX && off + 0x2000 <= len {
+                *slot = off;
+            }
+        }
+    }
+
+    /// Fast direct read from a precomputed 8 KB ROM bank, or `None` if slow handling is needed.
+    #[inline(always)]
+    #[must_use]
+    pub fn read_bank_fast(&self, bank: usize, off: usize) -> Option<u8> {
+        let base = *self.bank_bases.get(bank)?;
+        if base != usize::MAX { Some(self.rom[base + off]) } else { None }
+    }
+
+    /// Returns 4 contiguous bytes from a precomputed 8 KB ROM bank when they stay inside one bank.
+    #[inline(always)]
+    #[must_use]
+    pub fn bank_ahead(&self, bank: usize, off: usize) -> Option<&[u8; 4]> {
+        if off > 0x2000 - 4 {
+            return None;
+        }
+        let base = *self.bank_bases.get(bank)?;
+        if base == usize::MAX {
+            return None;
+        }
+        self.rom.get(base + off..)?.first_chunk()
     }
 
     /// Resets mapper registers (e.g. SF2 bank) without erasing ROM.
     pub fn reset(&mut self) {
         self.sf2_bank = 0;
         self.card_ram.fill(0);
+        self.rebuild_banks();
     }
 
     /// Reads one byte from HuCard space (`phys` in `0x00_0000..=0x0F_FFFF`, banks `$00..=$7F`).
@@ -158,7 +241,11 @@ impl HuCard {
         let addr = (phys & 0x0F_FFFF) as usize;
         match self.mapper {
             Mapper::Sf2 if (addr & 0x1FFC) == 0x1FF0 => {
-                self.sf2_bank = (addr & 3) as u8;
+                let bank = (addr & 3) as u8;
+                if self.sf2_bank != bank {
+                    self.sf2_bank = bank;
+                    self.rebuild_banks();
+                }
             }
             Mapper::Populous if (0x8_0000..0x8_8000).contains(&addr) => {
                 self.card_ram[addr - 0x8_0000] = val;
@@ -181,6 +268,7 @@ impl Stateful for HuCard {
                 self.card_ram.state(io);
             }
         });
+        self.rebuild_banks();
     }
 }
 
