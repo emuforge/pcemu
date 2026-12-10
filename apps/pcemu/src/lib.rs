@@ -4,20 +4,16 @@
 
 use std::path::Path;
 
-use forge_app::files;
 use forge_app::screen::Screen;
 use forge_app::standalone::{
     Button, Console, Core, Emulator, Input, Opens, PLAYERS, Setting, Start, Values,
 };
 use pcemu_core::{Console as Pce, Input as Held, Region, Settings, System, button, disc_id_data};
-use pcemu_disc::{ForgeDisc, is_disc};
+use pcemu_disc::ForgeDisc;
 
 const fn btn(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
 }
-
-/// HuCard file extensions recognised on disk and inside `.zip` archives.
-const EXTENSIONS: &[&str] = &["pce", "sgx"];
 
 /// Standard PC Engine 2-button pad + Avenue Pad 6 buttons (III–VI).
 static BUTTONS: [Button; 12] = [
@@ -64,6 +60,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "system",
@@ -73,6 +70,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: true,
         on_controls: false,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "controller",
@@ -82,6 +80,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: false,
         on_controls: true,
         excludes: "",
+        per_game: false,
     },
     Setting {
         name: "multitap",
@@ -91,6 +90,7 @@ static SETTINGS: [Setting; 4] = [
         at_reset: false,
         on_controls: true,
         excludes: "",
+        per_game: false,
     },
 ];
 
@@ -99,14 +99,14 @@ pub static EMULATOR: Emulator = Emulator {
     name: "pcemu",
     version: env!("CARGO_PKG_VERSION"),
     commit: option_env!("EMUFORGE_BUILD_COMMIT"),
-    files: &["pce", "sgx", "cue", "chd", "zip"],
+    files: &["pce", "sgx"],
     buttons: &BUTTONS,
     own_screen: false,
     settings: &SETTINGS,
     help: "\
 Gamepad: D-pad or left stick, right button (I), bottom button (II), Start (Run), Select
 6-Button: left (III), top (IV), L1 (V), R1 (VI)",
-    load: |game, start| Ok(Box::new(Game::load(game, start, None)?)),
+    load: |game, start| Ok(Box::new(Game::load(game, start)?)),
 };
 
 fn region_from_name(name: &str) -> Option<Region> {
@@ -128,35 +128,31 @@ struct Game {
 }
 
 impl Game {
-    fn open(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        if is_disc(path) {
-            let mut disc = ForgeDisc(forge_disc::Disc::open(path)?);
-            let id_data = disc_id_data(&mut disc);
-            let name = path.file_name().and_then(|n| n.to_str());
-            let region = match start.settings()[SETTING_REGION] {
-                1 => Region::Japan,
-                2 => Region::Usa,
-                _ => name.and_then(region_from_name).unwrap_or(Region::Japan),
-            };
-            let system = match start.settings()[SETTING_SYSTEM] {
-                2 => System::SuperGrafx,
-                _ => System::PcEngine,
-            };
-            let six_button = start.settings()[SETTING_CONTROLLER] != 0;
-            let multitap = start.settings()[SETTING_MULTITAP] != 0;
-            let settings = Settings { system, region, six_button, multitap, ..Settings::default() };
-            let mut console = Pce::load_disc(Box::new(disc), settings)?;
-            if let Some(save) = start.battery(&id_data)? {
-                console.load_battery(&save);
-            }
-            return Ok(Box::new(Self { console, id_data, six_button, multitap }));
+    fn load_disc(disc: forge_disc::Disc, start: &Start) -> Result<Box<dyn Console>, String> {
+        let mut disc = ForgeDisc(disc);
+        let id_data = disc_id_data(&mut disc);
+        let name = start.game_name();
+        let region = match start.settings()[SETTING_REGION] {
+            1 => Region::Japan,
+            2 => Region::Usa,
+            _ => name.and_then(region_from_name).unwrap_or(Region::Japan),
+        };
+        let system = match start.settings()[SETTING_SYSTEM] {
+            2 => System::SuperGrafx,
+            _ => System::PcEngine,
+        };
+        let six_button = start.settings()[SETTING_CONTROLLER] != 0;
+        let multitap = start.settings()[SETTING_MULTITAP] != 0;
+        let settings = Settings { system, region, six_button, multitap, ..Settings::default() };
+        let mut console = Pce::load_disc(Box::new(disc), settings)?;
+        if let Some(save) = start.battery(&id_data)? {
+            console.load_battery(&save);
         }
-        let game = files::read_game(path, EXTENSIONS)?;
-        Ok(Box::new(Self::load(&game, start, Some(path))?))
+        Ok(Box::new(Self { console, id_data, six_button, multitap }))
     }
 
-    fn load(game: &[u8], start: &Start, path: Option<&Path>) -> Result<Self, String> {
-        let name = path.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    fn load(game: &[u8], start: &Start) -> Result<Self, String> {
+        let name = start.game_name();
         let region = match start.settings()[SETTING_REGION] {
             1 => Region::Japan,
             2 => Region::Usa,
@@ -165,7 +161,7 @@ impl Game {
         let system = match start.settings()[SETTING_SYSTEM] {
             1 => System::PcEngine,
             2 => System::SuperGrafx,
-            _ => Pce::detect_system(path),
+            _ => Pce::detect_system(name.map(Path::new)),
         };
         let six_button = start.settings()[SETTING_CONTROLLER] != 0;
         let multitap = start.settings()[SETTING_MULTITAP] != 0;
@@ -267,8 +263,8 @@ impl Console for Game {
     }
 }
 
-/// The core as a front end takes it.
-pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(Game::open) };
+/// The core as a front end takes it: HuCards are read whole, and discs are opened.
+pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Discs(Game::load_disc) };
 
 /// Desktop metadata (icon and desktop entry).
 pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
@@ -281,7 +277,7 @@ pub const DESKTOP: forge_app::desktop::App = forge_app::desktop::App {
 #[cfg(not(target_os = "android"))]
 pub fn main() -> std::process::ExitCode {
     forge_app::desktop::set(DESKTOP);
-    forge_app::standalone::main_with_paths(&EMULATOR, Game::open)
+    forge_app::standalone::main_with_discs(&EMULATOR, Game::load_disc)
 }
 
 /// Android entry point.
@@ -289,5 +285,5 @@ pub fn main() -> std::process::ExitCode {
 #[allow(unsafe_code, reason = "the activity finds the app by this name")]
 #[unsafe(no_mangle)]
 fn android_main(app: forge_app::standalone::AndroidApp) {
-    forge_app::standalone::android_main_with_paths(&EMULATOR, Game::open, app);
+    forge_app::standalone::android_main_with_discs(&EMULATOR, Game::load_disc, app);
 }
