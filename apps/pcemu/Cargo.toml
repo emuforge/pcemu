@@ -13,13 +13,24 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["activity"]
+default = ["activity", "autofire", "speed", "palette", "overscan", "ntsc", "audio_mix"]
 # Android's entry point (`android_main`), for this app's own APK. A front end that links several
 # cores into one library has its own, and turns this off (`default-features = false`).
 activity = []
+# Default-built optional extras (each is zero-cost when set to Off / Stock).
+autofire = ["dep:forge-extra-autofire"]
+speed = ["dep:forge-extra-speed"]
+palette = []
+overscan = ["dep:forge-extra-overscan"]
+ntsc = ["dep:forge-extra-ntsc"]
+audio_mix = []
 
 [dependencies]
 forge-app.workspace = true
 forge-disc.workspace = true
+forge-extra-autofire = { workspace = true, optional = true }
+forge-extra-ntsc = { workspace = true, optional = true }
+forge-extra-overscan = { workspace = true, optional = true }
+forge-extra-speed = { workspace = true, optional = true }
 pcemu-core = { path = "../../crates/pcemu-core" }
 pcemu-disc = { path = "../../crates/pcemu-disc" }

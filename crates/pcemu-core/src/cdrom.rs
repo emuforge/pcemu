@@ -128,6 +128,12 @@ pub struct CdRom {
     pub cdda_peak_r: u16,
     /// Sense key for `REQUEST SENSE` (`0x03`).
     pub sense_key: u8,
+    /// Optional CD-DA mix volume percentage (`100` = stock balance, not serialized).
+    pub cdda_volume: u16,
+    /// Optional ADPCM mix volume percentage (`100` = stock balance, not serialized).
+    pub adpcm_volume: u16,
+    /// Configured CD drive speed multiplier (`1`, `2`, `4`, `8`, or `0` = Fast; not serialized).
+    pub speed_multiplier: u8,
 }
 
 impl Default for CdRom {
@@ -176,6 +182,9 @@ impl CdRom {
             cdda_peak_l: self.cdda_peak_l,
             cdda_peak_r: self.cdda_peak_r,
             sense_key: self.sense_key,
+            cdda_volume: self.cdda_volume,
+            adpcm_volume: self.adpcm_volume,
+            speed_multiplier: self.speed_multiplier,
         }
     }
 
@@ -218,6 +227,9 @@ impl CdRom {
             cdda_peak_l: 0,
             cdda_peak_r: 0,
             sense_key: 0,
+            cdda_volume: 100,
+            adpcm_volume: 100,
+            speed_multiplier: 1,
         }
     }
 
@@ -676,14 +688,26 @@ impl CdRom {
         let mut peak_l = 0u16;
         let mut peak_r = 0u16;
 
+        let custom_vol = self.cdda_volume != 100 || self.adpcm_volume != 100;
+        let cd_vol = i32::from(self.cdda_volume);
+        let ad_vol = i32::from(self.adpcm_volume);
+
         for frame in stereo_pcm.as_chunks_mut::<2>().0 {
-            let ad = i32::from(self.adpcm.step_sample_44k());
+            let mut ad = i32::from(self.adpcm.step_sample_44k());
             let (cd_l, cd_r) = self.next_cdda_sample();
             peak_l = peak_l.max(cd_l.unsigned_abs());
             peak_r = peak_r.max(cd_r.unsigned_abs());
 
-            let l = (i32::from(frame[0]) + ad + (i32::from(cd_l) >> 1)).clamp(-32768, 32767) as i16;
-            let r = (i32::from(frame[1]) + ad + (i32::from(cd_r) >> 1)).clamp(-32768, 32767) as i16;
+            let mut cd_l_mix = i32::from(cd_l) >> 1;
+            let mut cd_r_mix = i32::from(cd_r) >> 1;
+            if custom_vol {
+                ad = ad * ad_vol / 100;
+                cd_l_mix = cd_l_mix * cd_vol / 100;
+                cd_r_mix = cd_r_mix * cd_vol / 100;
+            }
+
+            let l = (i32::from(frame[0]) + ad + cd_l_mix).clamp(-32768, 32767) as i16;
+            let r = (i32::from(frame[1]) + ad + cd_r_mix).clamp(-32768, 32767) as i16;
             frame[0] = l;
             frame[1] = r;
         }

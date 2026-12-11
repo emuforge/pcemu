@@ -113,6 +113,8 @@ pub struct Vdc {
     pub latched_hds: u16,
     /// Whether this VDC is currently asserting its IRQ line.
     pub irq_pending: bool,
+    /// Optional runtime flag lifting the 16 sprite-cells-per-scanline hardware cap (not serialized).
+    pub no_sprite_limit: bool,
 }
 
 impl Default for Vdc {
@@ -147,6 +149,7 @@ impl Vdc {
             latched_hdw: 31,
             latched_hds: 2,
             irq_pending: false,
+            no_sprite_limit: false,
         };
         vdc.reset();
         vdc
@@ -504,7 +507,8 @@ impl Vdc {
             fg: false,
             flip_x: false,
             is_sprite0: false,
-        }; 16];
+        }; 128];
+        let max_cells = if self.no_sprite_limit { 128 } else { 16 };
         let mut cell_count = 0usize;
         let mut overflow = false;
 
@@ -548,7 +552,7 @@ impl Vdc {
             let row_in_cell = sy & 15;
 
             for cx in 0..width_cells {
-                if cell_count >= 16 {
+                if cell_count >= max_cells {
                     overflow = true;
                     break;
                 }

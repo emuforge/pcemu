@@ -291,6 +291,10 @@ pub struct Huc6280 {
     /// (`$0C00..=$0FFF` timer, `$1400..=$17FF` IRQ, and the shared I/O latch).
     /// Left `false` for flat-RAM single-step CPU tests.
     pub internal_io: bool,
+    /// CPU overclock percentage (`100` = exact stock hardware; not serialized).
+    pub overclock_percent: u32,
+    /// Fractional remainder when scaling CPU master cycles to 1x peripheral/timer time.
+    overclock_rem: u32,
 }
 
 impl Default for Huc6280 {
@@ -320,7 +324,29 @@ impl Huc6280 {
             nmi_pending: false,
             prev_irq_inhibit: true,
             internal_io: false,
+            overclock_percent: 100,
+            overclock_rem: 0,
         }
+    }
+
+    /// Sets the CPU overclock percentage (`100` = exact stock hardware).
+    pub fn set_overclock_percent(&mut self, percent: u32) {
+        let clamped = percent.max(100);
+        self.overclock_percent = clamped;
+        if clamped == 100 {
+            self.overclock_rem = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn scale_master(&mut self, master: u32) -> u32 {
+        if self.overclock_percent <= 100 {
+            return master;
+        }
+        let num = u64::from(master) * 100 + u64::from(self.overclock_rem);
+        let pct = u64::from(self.overclock_percent);
+        self.overclock_rem = (num % pct) as u32;
+        (num / pct) as u32
     }
 
     /// Resets the CPU and loads `PC` from the reset vector (`$FFFE`–`$FFFF` in bank `0x00`).
@@ -556,7 +582,8 @@ impl Huc6280 {
                 && let Some(ran) = on_trap(self, bus, phys)
             {
                 spent += ran;
-                bus.advance_master(ran);
+                let real = self.scale_master(ran);
+                bus.advance_master(real);
                 stirred = true;
                 last_sig = u64::MAX;
                 continue;
@@ -570,8 +597,9 @@ impl Huc6280 {
             let stall = bus.take_stall_cycles();
             let master = (cpu_cycles + stall) * master_per;
             spent += master;
-            bus.advance_master(master);
-            self.tick_timer(master);
+            let real = self.scale_master(master);
+            bus.advance_master(real);
+            self.tick_timer(real);
 
             if matches!(
                 opcode,
@@ -591,13 +619,21 @@ impl Huc6280 {
                         (u64::from(regs) << 24) | (u64::from(self.p) << 16) | u64::from(self.pc);
                     if sig == last_sig && spent < budget {
                         let loop_master = spent - last_spent;
-                        let limit = (budget - spent).min(self.next_timer_event());
+                        let next_tiq = self.next_timer_event();
+                        let timer_limit = if self.overclock_percent <= 100 || next_tiq == u32::MAX {
+                            next_tiq
+                        } else {
+                            ((u64::from(next_tiq) * u64::from(self.overclock_percent)) / 100)
+                                .min(u64::from(u32::MAX)) as u32
+                        };
+                        let limit = (budget - spent).min(timer_limit);
                         let skip = limit.saturating_sub(1) / loop_master;
                         if skip > 0 {
                             let advance = skip * loop_master;
                             spent += advance;
-                            bus.advance_master(advance);
-                            self.tick_timer(advance);
+                            let real = self.scale_master(advance);
+                            bus.advance_master(real);
+                            self.tick_timer(real);
                         }
                     }
                     last_sig = sig;

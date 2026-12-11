@@ -46,10 +46,16 @@ pub struct Settings {
     pub six_button: bool,
     /// 5-player Multitap attached.
     pub multitap: bool,
+    /// Enable Super CD-ROM² 192 KB RAM (`System Card 3.0`, default `true`).
+    pub super_cd: bool,
     /// Enable Arcade Card 2 MB RAM when running CD-ROM² discs (default `true`).
     pub arcade_card: bool,
     /// Fast CD-ROM² loading (default `true`).
     pub fast_load: bool,
+    /// Enable 2 KB backup RAM (`$F7`) for HuCards (default `true`).
+    pub hucard_bram: bool,
+    /// Optional HuC6280 PSG revision (`None` = Auto, `Some(false)` = HuC6280, `Some(true)` = HuC6280A).
+    pub psg_rev_a: Option<bool>,
 }
 
 impl Default for Settings {
@@ -59,8 +65,11 @@ impl Default for Settings {
             region: Region::Japan,
             six_button: false,
             multitap: false,
+            super_cd: true,
             arcade_card: true,
             fast_load: true,
+            hucard_bram: true,
+            psg_rev_a: None,
         }
     }
 }
@@ -92,6 +101,8 @@ pub(crate) struct Hardware {
     pub(crate) watch_reads: bool,
     /// Developer-only: physical ROM addresses read while `watch_reads` is active.
     pub(crate) watched_reads: Vec<u32>,
+    /// Whether 2 KB backup RAM (`$F7`) is enabled for HuCard sessions.
+    pub(crate) bram_enabled: bool,
 }
 
 impl Hardware {
@@ -138,7 +149,13 @@ impl Hardware {
                 let idx = (usize::from(bank - 0x80) << 13) | usize::from(off);
                 self.cdrom.cd_ram[idx]
             }
-            0xF7 => self.bram.read(off),
+            0xF7 => {
+                if self.bram_enabled {
+                    self.bram.read(off)
+                } else {
+                    0xFF
+                }
+            }
             0xFF => match off {
                 0x0000..=0x03FF => {
                     self.stall_cycles += 1;
@@ -190,7 +207,11 @@ impl Hardware {
                 let idx = (usize::from(bank - 0x80) << 13) | usize::from(off);
                 self.cdrom.cd_ram[idx] = val;
             }
-            0xF7 => self.bram.write(off, val),
+            0xF7 => {
+                if self.bram_enabled {
+                    self.bram.write(off, val);
+                }
+            }
             0xFF => match off {
                 0x0000..=0x03FF => {
                     self.stall_cycles += 1;
@@ -469,6 +490,10 @@ pub struct Console {
     step_scanline: u16,
     /// Master cycles spent in the current scanline during single-instruction stepping.
     step_line_spent: u32,
+    /// Optional CPU overclock percentage (`100` = stock hardware, not serialized).
+    overclock_percent: u32,
+    /// Optional PSG mix volume percentage (`100` = stock hardware, not serialized).
+    psg_volume: u16,
 }
 
 impl Console {
@@ -502,7 +527,7 @@ impl Console {
             return Err("disc image has no tracks".into());
         }
         let bios = HuCard::load(&syscard::build_rom())?;
-        let cdrom = CdRom::new(disc, true, settings.fast_load);
+        let cdrom = CdRom::new(disc, settings.super_cd, settings.fast_load);
         let arcade = ArcadeCard::new(settings.arcade_card);
         Ok(Self::build(bios, cdrom, arcade, settings, true))
     }
@@ -521,7 +546,7 @@ impl Console {
             return Err("disc image has no tracks".into());
         }
         let bios = HuCard::load(firmware_rom)?;
-        let cdrom = CdRom::new(disc, true, settings.fast_load);
+        let cdrom = CdRom::new(disc, settings.super_cd, settings.fast_load);
         let arcade = ArcadeCard::new(settings.arcade_card);
         Ok(Self::build(bios, cdrom, arcade, settings, false))
     }
@@ -542,6 +567,10 @@ impl Console {
         let mut cpu = Huc6280::new();
         cpu.internal_io = true;
 
+        let mut psg = Psg::new();
+        psg.rev_a = settings.psg_rev_a.unwrap_or(settings.system == System::SuperGrafx);
+        let bram_enabled = cdrom.attached || settings.hucard_bram;
+
         let mut hw = Hardware {
             system: settings.system,
             hucard,
@@ -551,7 +580,7 @@ impl Console {
             vdc: Vdc::new(),
             vdc2: Vdc::new(),
             vpc: Vpc::new(),
-            psg: Psg::new(),
+            psg,
             joypad,
             cdrom,
             arcade,
@@ -561,6 +590,7 @@ impl Console {
             headless: false,
             watch_reads: false,
             watched_reads: Vec::new(),
+            bram_enabled,
         };
         cpu.reset(&mut hw);
 
@@ -577,6 +607,8 @@ impl Console {
             total_master: 0,
             step_scanline: 0,
             step_line_spent: 0,
+            overclock_percent: 100,
+            psg_volume: 100,
         }
     }
 
@@ -611,6 +643,37 @@ impl Console {
         self.hw.joypad.multitap = multitap;
     }
 
+    /// Sets the HuC6280 CPU overclock percentage (`100` = stock hardware).
+    pub fn set_cpu_overclock(&mut self, percent: u32) {
+        let clamped = percent.max(100);
+        self.overclock_percent = clamped;
+        self.cpu.set_overclock_percent(clamped);
+    }
+
+    /// Lifts or restores the 16 sprite-cells-per-scanline hardware limit on both VDCs.
+    pub fn set_no_sprite_limit(&mut self, enabled: bool) {
+        self.hw.vdc.no_sprite_limit = enabled;
+        self.hw.vdc2.no_sprite_limit = enabled;
+    }
+
+    /// Selects Composite NTSC (`true`) or linear RGB (`false`) VCE palette output.
+    pub fn set_composite_palette(&mut self, composite: bool) {
+        self.hw.vce.set_composite_palette(composite);
+    }
+
+    /// Sets CD drive speed multiplier (`1`, `2`, `4`, `8`, or `0` = Fast).
+    pub fn set_cd_speed(&mut self, multiplier: u8) {
+        self.hw.cdrom.speed_multiplier = multiplier;
+        self.hw.cdrom.fast_load = multiplier != 1;
+    }
+
+    /// Sets CD-DA, ADPCM, and PSG mix volume percentages (`100` = stock balance).
+    pub fn set_audio_volumes(&mut self, cdda_percent: u16, adpcm_percent: u16, psg_percent: u16) {
+        self.hw.cdrom.cdda_volume = cdda_percent;
+        self.hw.cdrom.adpcm_volume = adpcm_percent;
+        self.psg_volume = psg_percent;
+    }
+
     /// Runs one complete video frame (`262` or `263` scanlines of `1365` master cycles each).
     pub fn run_frame(&mut self, input: Input) {
         self.hw.joypad.input = input;
@@ -629,11 +692,17 @@ impl Console {
         let mut max_w = 0usize;
         let mut max_y = 0usize;
 
+        let line_budget = if self.overclock_percent <= 100 {
+            MASTER_PER_SCANLINE
+        } else {
+            ((u64::from(MASTER_PER_SCANLINE) * u64::from(self.overclock_percent)) / 100) as u32
+        };
+
         for scanline in 0..total_lines {
-            if self.cycle_debt >= MASTER_PER_SCANLINE {
-                self.cycle_debt -= MASTER_PER_SCANLINE;
+            if self.cycle_debt >= line_budget {
+                self.cycle_debt -= line_budget;
             } else {
-                let budget = MASTER_PER_SCANLINE - self.cycle_debt;
+                let budget = line_budget - self.cycle_debt;
                 let spent = if !self.hw.cdrom.attached && !self.using_builtin_bios {
                     self.cpu.run_budget(&mut self.hw, budget)
                 } else if !self.using_builtin_bios {
@@ -710,6 +779,12 @@ impl Console {
         // Flush remaining PSG cycles and mix CD-DA + ADPCM audio for the frame.
         self.hw.sync_psg();
         if !self.hw.headless {
+            if self.psg_volume != 100 {
+                let vol = i32::from(self.psg_volume);
+                for sample in &mut self.hw.psg.buffer {
+                    *sample = (i32::from(*sample) * vol / 100).clamp(-32768, 32767) as i16;
+                }
+            }
             self.hw.cdrom.mix_audio(&mut self.hw.psg.buffer);
         }
 
@@ -819,6 +894,16 @@ impl Console {
     #[must_use]
     pub fn ram(&self) -> &[u8] {
         if self.hw.system == System::SuperGrafx { &self.hw.ram } else { &self.hw.ram[..0x2000] }
+    }
+
+    /// Mutable slice to work RAM (`8 KB` on standard PCE, `32 KB` on SuperGrafx).
+    #[must_use]
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        if self.hw.system == System::SuperGrafx {
+            &mut self.hw.ram
+        } else {
+            &mut self.hw.ram[..0x2000]
+        }
     }
 
     /// Battery-backed 2 KB BRAM if written by the game.
@@ -948,6 +1033,7 @@ impl Console {
             headless: self.hw.headless,
             watch_reads: false,
             watched_reads: Vec::new(),
+            bram_enabled: self.hw.bram_enabled,
         };
         Self {
             cpu: self.cpu.clone(),
@@ -962,6 +1048,8 @@ impl Console {
             total_master: self.total_master,
             step_scanline: self.step_scanline,
             step_line_spent: self.step_line_spent,
+            overclock_percent: self.overclock_percent,
+            psg_volume: self.psg_volume,
         }
     }
 
@@ -1084,12 +1172,6 @@ impl Console {
     /// Mutable access to the HuC6280 CPU state (for `forge-firmware` following).
     pub const fn cpu_mut(&mut self) -> &mut Huc6280 {
         &mut self.cpu
-    }
-
-    /// Mutable access to work RAM (`$F8` = 8 KB on standard PCE, `$F8..=$FB` = 32 KB on SGX).
-    pub fn ram_mut(&mut self) -> &mut [u8] {
-        let len = if self.hw.system == System::SuperGrafx { 0x8000 } else { 0x2000 };
-        &mut self.hw.ram[..len]
     }
 
     /// Read-only access to the 64 KB CD-ROM² RAM (`$80..=$87`).

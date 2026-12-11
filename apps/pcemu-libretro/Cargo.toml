@@ -17,5 +17,5 @@ name = "pcemu_libretro"
 crate-type = ["cdylib"]
 
 [dependencies]
-pcemu = { path = "../pcemu", default-features = false }
+pcemu = { path = "../pcemu", default-features = false, features = ["autofire", "speed", "palette", "overscan", "ntsc", "audio_mix"] }
 forge-libretro.workspace = true

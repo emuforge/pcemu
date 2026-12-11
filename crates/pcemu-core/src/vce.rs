@@ -55,6 +55,8 @@ pub struct Vce {
     pub cram: [u16; 512],
     /// Precomputed RGBA8888 lookup table synced with `cram` and `control` bit 7.
     pub rgba_lut: [[u8; 4]; 512],
+    /// Whether to use NTSC composite video color matrix instead of linear RGB (not serialized).
+    pub composite_palette: bool,
 }
 
 impl Default for Vce {
@@ -67,9 +69,23 @@ impl Vce {
     /// Creates a reset VCE with black palette and 5.37 MHz / 262-line mode.
     #[must_use]
     pub fn new() -> Self {
-        let mut vce = Self { control: 0, cta: 0, cram: [0; 512], rgba_lut: [[0, 0, 0, 255]; 512] };
+        let mut vce = Self {
+            control: 0,
+            cta: 0,
+            cram: [0; 512],
+            rgba_lut: [[0, 0, 0, 255]; 512],
+            composite_palette: false,
+        };
         vce.rebuild_lut();
         vce
+    }
+
+    /// Selects Composite NTSC (`true`) or linear RGB (`false`) color output and rebuilds the LUT.
+    pub fn set_composite_palette(&mut self, composite: bool) {
+        if self.composite_palette != composite {
+            self.composite_palette = composite;
+            self.rebuild_lut();
+        }
     }
 
     /// Resets control and palette address (VRAM/CRAM contents are cleared).
@@ -124,11 +140,43 @@ impl Vce {
         }
     }
 
+    /// Converts one 9-bit GRB333 value using NTSC composite YUV encoding/decoding response.
+    #[inline(always)]
+    #[must_use]
+    pub fn grb333_to_composite_rgba(raw: u16, grayscale: bool) -> [u8; 4] {
+        let [r8, g8, b8, _] = Self::grb333_to_rgba(raw, grayscale);
+        if grayscale {
+            return [r8, g8, b8, 255];
+        }
+        // Approximate HuC6260 NTSC composite video output: slightly warmer red/yellow phase and
+        // gentle CRT contrast curve derived from NTSC YUV modulation.
+        let r = f32::from(r8) / 255.0;
+        let g = f32::from(g8) / 255.0;
+        let b = f32::from(b8) / 255.0;
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        let u = (b - y) * 0.493;
+        let v = (r - y) * 0.877;
+        // Slight NTSC composite hue shift (-5 deg) and warm saturation scaling.
+        let cos_h = 0.9962_f32;
+        let sin_h = -0.0872_f32;
+        let u2 = (u * cos_h - v * sin_h) * 0.94;
+        let v2 = (u * sin_h + v * cos_h) * 0.96;
+        let cr = (y + v2 / 0.877).clamp(0.0, 1.0);
+        let cg = (y - 0.39465 * u2 - 0.58060 * v2).clamp(0.0, 1.0);
+        let cb = (y + u2 / 0.493).clamp(0.0, 1.0);
+        [(cr * 255.0).round() as u8, (cg * 255.0).round() as u8, (cb * 255.0).round() as u8, 255]
+    }
+
     /// Rebuilds the 512-entry RGBA lookup table from `cram` and grayscale mode.
     pub fn rebuild_lut(&mut self) {
         let gray = self.grayscale();
+        let composite = self.composite_palette;
         for (raw, out) in self.cram.iter().zip(self.rgba_lut.iter_mut()) {
-            *out = Self::grb333_to_rgba(*raw, gray);
+            *out = if composite {
+                Self::grb333_to_composite_rgba(*raw, gray)
+            } else {
+                Self::grb333_to_rgba(*raw, gray)
+            };
         }
     }
 

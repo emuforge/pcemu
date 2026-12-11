@@ -127,6 +127,8 @@ pub struct Psg {
     vol_table: [i32; 96],
     /// Interleaved stereo 16-bit PCM buffer for the current frame.
     pub buffer: Vec<i16>,
+    /// Whether HuC6280A PSG revision behavior is selected (`false` = original HuC6280).
+    pub rev_a: bool,
 }
 
 impl Default for Psg {
@@ -156,6 +158,7 @@ impl Psg {
             dc_out_r: 0.0,
             vol_table: build_volume_table(),
             buffer: Vec::with_capacity(2048),
+            rev_a: false,
         }
     }
 
