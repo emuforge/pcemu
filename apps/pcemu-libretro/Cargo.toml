@@ -18,4 +18,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pcemu = { path = "../pcemu", default-features = false, features = ["autofire", "speed", "palette", "overscan", "ntsc", "audio_mix"] }
+pcemu-core = { path = "../../crates/pcemu-core" }
+pcemu-disc = { path = "../../crates/pcemu-disc" }
+forge-c.workspace = true
+forge-disc.workspace = true
 forge-libretro.workspace = true

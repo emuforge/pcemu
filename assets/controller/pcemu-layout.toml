@@ -1,0 +1,125 @@
+version = 1
+emulator = "pcemu"
+viewbox = [400, 260]
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.235
+y = 0.423
+r = 0.028
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.235
+y = 0.608
+r = 0.028
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.175
+y = 0.515
+r = 0.028
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+shape = "dpad_arm"
+x = 0.295
+y = 0.515
+r = 0.028
+analog = false
+
+[[control]]
+id = "I"
+label = "I"
+group = "face"
+shape = "circle"
+x = 0.830
+y = 0.523
+r = 0.035
+analog = false
+
+[[control]]
+id = "II"
+label = "II"
+group = "face"
+shape = "circle"
+x = 0.735
+y = 0.554
+r = 0.035
+analog = false
+
+[[control]]
+id = "III"
+label = "III"
+group = "face"
+shape = "circle"
+x = 0.640
+y = 0.585
+r = 0.035
+analog = false
+
+[[control]]
+id = "IV"
+label = "IV"
+group = "face"
+shape = "circle"
+x = 0.645
+y = 0.431
+r = 0.028
+analog = false
+
+[[control]]
+id = "V"
+label = "V"
+group = "face"
+shape = "circle"
+x = 0.735
+y = 0.400
+r = 0.028
+analog = false
+
+[[control]]
+id = "VI"
+label = "VI"
+group = "face"
+shape = "circle"
+x = 0.825
+y = 0.377
+r = 0.028
+analog = false
+
+[[control]]
+id = "select"
+label = "Select"
+group = "center"
+shape = "pill"
+x = 0.413
+y = 0.585
+w = 0.075
+h = 0.046
+analog = false
+
+[[control]]
+id = "run"
+label = "Run"
+group = "center"
+shape = "pill"
+x = 0.513
+y = 0.585
+w = 0.075
+h = 0.046
+analog = false
