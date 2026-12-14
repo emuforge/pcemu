@@ -2,14 +2,20 @@
 
 [pcemu](README.md)
 
+# Using and building
+
+- [Using pcemu](using.md)
 - [Status](status.md)
 - [Features](features.md)
-- [How it was made](how-it-was-made.md)
 - [Development](development.md)
+- [Releasing](releasing.md)
+- [Releases](releases.md)
 
 # Design
 
 - [Architecture](architecture.md)
+- [Savestates](savestates.md)
+- [How it was made](how-it-was-made.md)
 
 # Hardware and formats
 
@@ -19,5 +25,5 @@
   - [PSG sound](hw/psg.md)
   - [HuCards and BRAM](hw/hucard.md)
   - [Controllers](hw/input.md)
-  - [CD-ROM² and Arcade Card](hw/cdrom.md)
+  - [CD-ROM2 and Arcade Card](hw/cdrom.md)
   - [System Card replacement](hw/system-card.md)

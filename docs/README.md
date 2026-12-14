@@ -1,12 +1,44 @@
 # pcemu
 
-A PC Engine / TurboGrafx-16, SuperGrafx, and CD-ROM² emulator in Rust, written
-from scratch as part of [emuforge](https://emuforge.org). These pages are for
-people who build it and work on it.
+pcemu is a PC Engine / TurboGrafx-16, SuperGrafx, and CD-ROM2 / Super CD-ROM2 / Arcade Card
+emulator core written from scratch in pure Rust under MPL-2.0, part of
+[emuforge](https://emuforge.org). It includes our own open-source Super System Card 3.0
+replacement so optical disc games run directly without any proprietary BIOS file.
 
-- [Status](status.md): what works today
-- [Features](features.md): the base and the console's hardware, and what is there
-- [Architecture](architecture.md): how it is put together, and how its parts talk to each other
-- [The hardware](hw/README.md): a page for each part of the console
-- [How it was made](how-it-was-made.md): decisions, build order, and verification
-- [Development](development.md): how to build, check and test it
+These pages are built from the `docs/` folder of
+[the repository](https://github.com/emuforge/pcemu) at `main`. Per-game test results live in the
+[compatibility database](https://emuforge.org/emulators/pcemu/compatibility/), never in these
+pages.
+
+## Using and building
+
+- **[Using pcemu](using.md)**: running HuCards and CD discs, controls, menu settings, extras, data
+  directory, platform notes, and libretro / `forge-c` usage.
+- **[Status](status.md)**: implemented console and CD add-on hardware, apps and front ends,
+  commandments remaining, and known gaps and guesses.
+- **[Features](features.md)**: emuforge base features, PC Engine / SuperGrafx / CD-ROM2 hardware
+  coverage, and optional extras.
+- **[Development](development.md)**: building, `tools/check.sh`, SingleStepTests for HuC6280,
+  `pcemu-dev`, `pcemu-lab`, boundary firmware watching, and Android/Wasm builds.
+- **[Releasing](releasing.md)**: CI workflows, published artifacts for each platform, build
+  attestation, and local release builds.
+- **[Releases](releases.md)**: versioned release notes and milestone summaries.
+
+## Design
+
+- **[Architecture](architecture.md)**: crates and layers, master clock and subsystem timing,
+  scanline execution order, physical memory map, bus fast paths, and lazy catch-up.
+- **[Savestates](savestates.md)**: `forge-state` file wrapper, ordered nested section table,
+  save/load validation, versioning, and limitations.
+- **[How it was made](how-it-was-made.md)**: owner decisions, agent work, from-scratch hardware
+  implementation, System Card boundary methodology, and caveats.
+
+## Hardware and formats
+
+- **[The hardware](hw/README.md)**: system overview linking [HuC6280 CPU](hw/cpu.md),
+  [VDC, VCE, and VPC](hw/video.md), [PSG sound](hw/psg.md), [HuCards and BRAM](hw/hucard.md),
+  [Controllers](hw/input.md), [CD-ROM2 and Arcade Card](hw/cdrom.md), and
+  [System Card replacement](hw/system-card.md).
+
+pcemu is written from scratch under MPL-2.0. Full credits and source boundaries are in
+[Attribution](../ATTRIBUTION.md). No game or proprietary BIOS ROM data is included.
