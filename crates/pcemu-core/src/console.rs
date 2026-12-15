@@ -476,8 +476,10 @@ pub struct Console {
     cycle_debt: u32,
     /// Current frame's output RGBA8888 framebuffer.
     framebuffer: Vec<u8>,
-    /// Staging buffer holding up to 242 × 512 RGBA pixels for the frame in progress.
+    /// Staging buffer holding up to 242 × 512 RGBA pixels for frames whose width changes mid-frame.
     staging: Vec<[u8; 4]>,
+    /// Reusable scanline buffer for SuperGrafx VDC #2 (empty on standard PC Engine).
+    line2: Vec<VdcPixel>,
     /// Active width of each staging row (handles dynamic width changes cleanly).
     row_widths: [u16; 242],
     /// Output width in pixels of the completed frame.
@@ -594,13 +596,22 @@ impl Console {
         };
         cpu.reset(&mut hw);
 
+        let mut framebuffer = Vec::with_capacity(512 * 242 * 4);
+        framebuffer.resize(256 * 240 * 4, 0);
+        let line2 = if settings.system == System::SuperGrafx {
+            vec![VdcPixel::default(); 512]
+        } else {
+            Vec::new()
+        };
+
         Self {
             cpu,
             hw,
             using_builtin_bios,
             cycle_debt: 0,
-            framebuffer: vec![0; 256 * 240 * 4],
+            framebuffer,
             staging: vec![[0, 0, 0, 255]; 512 * 242],
+            line2,
             row_widths: [256; 242],
             width: 256,
             height: 240,
@@ -686,11 +697,24 @@ impl Console {
             self.hw.vdc2.start_frame();
         }
 
+        let is_sgx = self.hw.system == System::SuperGrafx;
         let total_lines = self.hw.vce.scanlines_per_frame();
         let mut line1 = [VdcPixel::default(); 512];
-        let mut line2 = [VdcPixel::default(); 512];
         let mut max_w = 0usize;
         let mut max_y = 0usize;
+
+        // Render active lines directly into `self.framebuffer` when width stays constant across
+        // the frame (the common case), falling back to `self.staging` only if HDW changes
+        // mid-frame or active lines arrive out of sequence.
+        let direct_w = self.hw.vdc.display_width().clamp(256, 512);
+        let mut direct = !self.hw.headless;
+        if direct {
+            let expected_h = self.height.clamp(192, 242);
+            let need = direct_w * expected_h * 4;
+            if self.framebuffer.len() < need {
+                self.framebuffer.resize(need, 0);
+            }
+        }
 
         let line_budget = if self.overclock_percent <= 100 {
             MASTER_PER_SCANLINE
@@ -736,8 +760,8 @@ impl Console {
 
             let disp_w = self.hw.vdc.display_width().clamp(256, 512);
             let active1 = self.hw.vdc.step_scanline(scanline, total_lines, &mut line1, disp_w);
-            let active2 = if self.hw.system == System::SuperGrafx {
-                self.hw.vdc2.step_scanline(scanline, total_lines, &mut line2, disp_w)
+            let active2 = if is_sgx {
+                self.hw.vdc2.step_scanline(scanline, total_lines, &mut self.line2, disp_w)
             } else {
                 None
             };
@@ -746,27 +770,49 @@ impl Console {
                 && let Some(y) = active1.or(active2)
                 && y < 242
             {
-                let row = &mut self.staging[y * 512..y * 512 + disp_w];
+                if direct && (disp_w != direct_w || y != max_y) {
+                    let fb_px = self.framebuffer[..max_y * direct_w * 4].as_chunks::<4>().0;
+                    for prev_y in 0..max_y {
+                        let src = &fb_px[prev_y * direct_w..(prev_y + 1) * direct_w];
+                        self.staging[prev_y * 512..prev_y * 512 + direct_w].copy_from_slice(src);
+                        self.row_widths[prev_y] = direct_w as u16;
+                    }
+                    direct = false;
+                }
+
                 let lut = &self.hw.vce.rgba_lut;
                 let display_on = (self.hw.vdc.regs[0x05]
                     & (crate::vdc::cr::BB | crate::vdc::cr::SB))
                     != 0
-                    || (self.hw.system == System::SuperGrafx
+                    || (is_sgx
                         && (self.hw.vdc2.regs[0x05] & (crate::vdc::cr::BB | crate::vdc::cr::SB))
                             != 0);
                 let backdrop = if display_on { lut[0] } else { lut[256] };
-                if self.hw.system == System::SuperGrafx {
-                    for x in 0..disp_w {
+
+                let row: &mut [[u8; 4]] = if direct {
+                    let need = (y + 1) * direct_w * 4;
+                    if self.framebuffer.len() < need {
+                        self.framebuffer.resize(direct_w * 242 * 4, 0);
+                    }
+                    self.framebuffer[y * direct_w * 4..need].as_chunks_mut::<4>().0
+                } else {
+                    self.row_widths[y] = disp_w as u16;
+                    &mut self.staging[y * 512..y * 512 + disp_w]
+                };
+
+                if is_sgx {
+                    let line2 = &self.line2[..disp_w];
+                    for (x, dst) in row.iter_mut().enumerate() {
                         let idx = self.hw.vpc.mix_pixel(x, line1[x], line2[x]);
-                        row[x] = if idx == 0 { backdrop } else { lut[usize::from(idx)] };
+                        *dst = if idx == 0 { backdrop } else { lut[usize::from(idx) & 0x1FF] };
                     }
                 } else {
-                    for x in 0..disp_w {
-                        let px = line1[x];
-                        row[x] = if px.opaque { lut[usize::from(px.index)] } else { backdrop };
+                    for (dst, &px) in row.iter_mut().zip(&line1[..disp_w]) {
+                        *dst =
+                            if px.opaque { lut[usize::from(px.index) & 0x1FF] } else { backdrop };
                     }
                 }
-                self.row_widths[y] = disp_w as u16;
+
                 if disp_w > max_w {
                     max_w = disp_w;
                 }
@@ -793,22 +839,32 @@ impl Console {
             let out_h = if max_y == 0 { 240 } else { max_y.clamp(192, 242) };
             self.width = out_w;
             self.height = out_h;
-            self.framebuffer.resize(out_w * out_h * 4, 0);
+            let total_bytes = out_w * out_h * 4;
             let backdrop = self.hw.vce.rgba_lut[256];
-            for y in 0..out_h {
-                let rw = usize::from(self.row_widths[y]).min(out_w);
-                let dst_row = &mut self.framebuffer[y * out_w * 4..(y + 1) * out_w * 4];
-                if y < max_y {
-                    let src_row = &self.staging[y * 512..y * 512 + rw];
-                    for (x, &px) in src_row.iter().enumerate() {
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&px);
-                    }
-                    for x in rw..out_w {
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&backdrop);
-                    }
-                } else {
-                    for x in 0..out_w {
-                        dst_row[x * 4..x * 4 + 4].copy_from_slice(&backdrop);
+            if direct && max_y > 0 {
+                self.framebuffer.resize(total_bytes, 0);
+                if max_y < out_h {
+                    self.framebuffer[max_y * out_w * 4..total_bytes]
+                        .as_chunks_mut::<4>()
+                        .0
+                        .fill(backdrop);
+                }
+            } else if direct {
+                self.framebuffer.resize(total_bytes, 0);
+                self.framebuffer.as_chunks_mut::<4>().0.fill(backdrop);
+            } else {
+                self.framebuffer.resize(total_bytes, 0);
+                for y in 0..out_h {
+                    let dst_row = &mut self.framebuffer[y * out_w * 4..(y + 1) * out_w * 4];
+                    if y < max_y {
+                        let rw = usize::from(self.row_widths[y]).min(out_w);
+                        let src_row = &self.staging[y * 512..y * 512 + rw];
+                        dst_row[..rw * 4].copy_from_slice(src_row.as_flattened());
+                        if rw < out_w {
+                            dst_row[rw * 4..].as_chunks_mut::<4>().0.fill(backdrop);
+                        }
+                    } else {
+                        dst_row.as_chunks_mut::<4>().0.fill(backdrop);
                     }
                 }
             }
@@ -1042,6 +1098,7 @@ impl Console {
             cycle_debt: self.cycle_debt,
             framebuffer: self.framebuffer.clone(),
             staging: self.staging.clone(),
+            line2: self.line2.clone(),
             row_widths: self.row_widths,
             width: self.width,
             height: self.height,
