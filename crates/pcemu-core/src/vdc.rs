@@ -115,6 +115,8 @@ pub struct Vdc {
     pub irq_pending: bool,
     /// Optional runtime flag lifting the 16 sprite-cells-per-scanline hardware cap (not serialized).
     pub no_sprite_limit: bool,
+    /// Per-scanline sprite occupancy scratch buffer (`bit 0` = drawn, `bit 1` = sprite #0).
+    spr_hit: [u8; 512],
 }
 
 impl Default for Vdc {
@@ -150,6 +152,7 @@ impl Vdc {
             latched_hds: 2,
             irq_pending: false,
             no_sprite_limit: false,
+            spr_hit: [0; 512],
         };
         vdc.reset();
         vdc
@@ -430,85 +433,144 @@ impl Vdc {
     fn render_active_line(&mut self, active_y: usize, out: &mut [VdcPixel], max_width: usize) {
         let disp_w = self.display_width().min(max_width);
         let blank = VdcPixel { index: 0, is_sprite: false, opaque: false };
-        for px in &mut out[..max_width] {
-            *px = blank;
-        }
-
         let cr_reg = self.regs[0x05];
 
         // 1. Background layer (4bpp planar 8x8 tiles via forge-planar).
-        if (cr_reg & cr::BB) != 0 {
+        if (cr_reg & cr::BB) != 0 && disp_w > 0 {
             let (map_w, map_h) = self.bg_map_size();
+            let map_w_mask = map_w - 1;
             let bxr = usize::from(self.regs[0x07] & 0x3FF);
             let by = usize::from(self.byr_counter & 0x1FF);
             let tile_y = (by >> 3) & (map_h - 1);
             let fine_y = by & 7;
             let row_base = tile_y * map_w;
+            let vram = &self.vram[..0x8000];
 
             let fine_x0 = bxr & 7;
             let mut screen_x = 0usize;
-            let mut tile_x = (bxr >> 3) & (map_w - 1);
+            let mut tile_x = (bxr >> 3) & map_w_mask;
 
-            while screen_x < disp_w {
-                let bat = self.vram[(row_base + tile_x) & 0x7FFF];
-                let tile_idx = usize::from(bat & 0x0FFF);
-                let pal_base = (bat >> 12) << 4;
-                let pat = (tile_idx << 4) + fine_y;
-                let w01 = self.vram[pat & 0x7FFF];
-                let w23 = self.vram[(pat + 8) & 0x7FFF];
-                let dots = planes4([
-                    (w01 & 0xFF) as u8,
-                    (w01 >> 8) as u8,
-                    (w23 & 0xFF) as u8,
-                    (w23 >> 8) as u8,
-                ])
-                .to_le_bytes();
-
-                let start_dot = if screen_x == 0 { fine_x0 } else { 0 };
-                for &c in &dots[start_dot..] {
-                    if screen_x >= disp_w {
-                        break;
-                    }
-                    if c != 0 {
-                        out[screen_x] = VdcPixel {
-                            index: pal_base | u16::from(c),
-                            is_sprite: false,
-                            opaque: true,
-                        };
-                    }
-                    screen_x += 1;
+            let write_bg = |dst: &mut [VdcPixel], dots: &[u8], pal_base: u16| {
+                for (out_px, &c) in dst.iter_mut().zip(dots) {
+                    *out_px = if c != 0 {
+                        VdcPixel { index: pal_base | u16::from(c), is_sprite: false, opaque: true }
+                    } else {
+                        blank
+                    };
                 }
-                tile_x = (tile_x + 1) & (map_w - 1);
+            };
+
+            // Leading partial tile when BXR is not 8-pixel aligned.
+            if fine_x0 != 0 {
+                let first_len = (8 - fine_x0).min(disp_w);
+                let bat = vram[(row_base + tile_x) & 0x7FFF];
+                let tile_idx = usize::from(bat & 0x0FFF);
+                let pat = (tile_idx << 4) + fine_y;
+                let w01 = vram[pat & 0x7FFF];
+                let w23 = vram[(pat + 8) & 0x7FFF];
+                if (w01 | w23) == 0 {
+                    out[..first_len].fill(blank);
+                } else {
+                    let pal_base = (bat >> 12) << 4;
+                    let dots = planes4([
+                        (w01 & 0xFF) as u8,
+                        (w01 >> 8) as u8,
+                        (w23 & 0xFF) as u8,
+                        (w23 >> 8) as u8,
+                    ])
+                    .to_le_bytes();
+                    write_bg(&mut out[..first_len], &dots[fine_x0..fine_x0 + first_len], pal_base);
+                }
+                screen_x = first_len;
+                tile_x = (tile_x + 1) & map_w_mask;
             }
+
+            // Interior full 8-pixel tiles without per-pixel edge or bounds checks.
+            while screen_x + 8 <= disp_w {
+                let bat = vram[(row_base + tile_x) & 0x7FFF];
+                let tile_idx = usize::from(bat & 0x0FFF);
+                let pat = (tile_idx << 4) + fine_y;
+                let w01 = vram[pat & 0x7FFF];
+                let w23 = vram[(pat + 8) & 0x7FFF];
+                let dst = &mut out[screen_x..screen_x + 8];
+                if (w01 | w23) == 0 {
+                    dst.fill(blank);
+                } else {
+                    let pal_base = (bat >> 12) << 4;
+                    let dots = planes4([
+                        (w01 & 0xFF) as u8,
+                        (w01 >> 8) as u8,
+                        (w23 & 0xFF) as u8,
+                        (w23 >> 8) as u8,
+                    ])
+                    .to_le_bytes();
+                    write_bg(dst, &dots, pal_base);
+                }
+                screen_x += 8;
+                tile_x = (tile_x + 1) & map_w_mask;
+            }
+
+            // Trailing partial tile when disp_w is not aligned to the interior tile stream.
+            if screen_x < disp_w {
+                let rem = disp_w - screen_x;
+                let bat = vram[(row_base + tile_x) & 0x7FFF];
+                let tile_idx = usize::from(bat & 0x0FFF);
+                let pat = (tile_idx << 4) + fine_y;
+                let w01 = vram[pat & 0x7FFF];
+                let w23 = vram[(pat + 8) & 0x7FFF];
+                if (w01 | w23) == 0 {
+                    out[screen_x..disp_w].fill(blank);
+                } else {
+                    let pal_base = (bat >> 12) << 4;
+                    let dots = planes4([
+                        (w01 & 0xFF) as u8,
+                        (w01 >> 8) as u8,
+                        (w23 & 0xFF) as u8,
+                        (w23 >> 8) as u8,
+                    ])
+                    .to_le_bytes();
+                    write_bg(&mut out[screen_x..disp_w], &dots[..rem], pal_base);
+                }
+            }
+
+            if disp_w < max_width {
+                out[disp_w..max_width].fill(blank);
+            }
+        } else {
+            out[..max_width].fill(blank);
         }
 
-        // 2. Hardware sprites (64 entries in SATB, max 16 × 16px cells per scanline).
+        // 2. Hardware sprites (64 entries in SATB, max 16 x 16px cells per scanline by default).
         if (cr_reg & cr::SB) == 0 {
             return;
         }
 
-        // Collect up to 16 sprite cells visible on this scanline in priority order (0..63).
+        if self.no_sprite_limit {
+            self.render_sprites::<128>(active_y, disp_w, cr_reg, out);
+        } else {
+            self.render_sprites::<16>(active_y, disp_w, cr_reg, out);
+        }
+    }
+
+    /// Evaluates up to `MAX_CELLS` 16px sprite cells on `active_y`, updates overflow/collision
+    /// status flags, and composites visible sprite pixels into `out[..disp_w]`.
+    fn render_sprites<const MAX_CELLS: usize>(
+        &mut self,
+        active_y: usize,
+        disp_w: usize,
+        cr_reg: u16,
+        out: &mut [VdcPixel],
+    ) {
         #[derive(Clone, Copy)]
-        struct Cell {
-            x: i32,
-            pat_addr: usize,
-            row_in_cell: usize,
+        struct SpriteCell {
+            x: i16,
+            pat_row: u16,
             pal_base: u16,
-            fg: bool,
-            flip_x: bool,
-            is_sprite0: bool,
+            flags: u8,
         }
 
-        let mut cells = [Cell {
-            x: 0,
-            pat_addr: 0,
-            row_in_cell: 0,
-            pal_base: 0,
-            fg: false,
-            flip_x: false,
-            is_sprite0: false,
-        }; 128];
-        let max_cells = if self.no_sprite_limit { 128 } else { 16 };
+        const EMPTY_CELL: SpriteCell = SpriteCell { x: 0, pat_row: 0, pal_base: 0, flags: 0 };
+        let mut cells = [EMPTY_CELL; MAX_CELLS];
         let mut cell_count = 0usize;
         let mut overflow = false;
 
@@ -532,6 +594,7 @@ impl Vdc {
             let flip_y = (attr & 0x8000) != 0;
             let fg = (attr & 0x0080) != 0;
             let pal_base = 256 + ((attr & 0x000F) << 4);
+            let flags = u8::from(fg) | (u8::from(flip_x) << 1) | (u8::from(spr == 0) << 2);
 
             // Pattern index masking per HuC6270 hardware rules for multi-cell sprites.
             let mut pat_num = usize::from((self.satb[base + 2] >> 1) & 0x3FF);
@@ -552,21 +615,15 @@ impl Vdc {
             let row_in_cell = sy & 15;
 
             for cx in 0..width_cells {
-                if cell_count >= max_cells {
+                if cell_count >= MAX_CELLS {
                     overflow = true;
                     break;
                 }
                 let pat_cx = if flip_x { width_cells - 1 - cx } else { cx };
                 let cell_pat = (pat_num + (cell_y << 1) + pat_cx) & 0x3FF;
-                cells[cell_count] = Cell {
-                    x: raw_x + (cx as i32) * 16,
-                    pat_addr: cell_pat << 6,
-                    row_in_cell,
-                    pal_base,
-                    fg,
-                    flip_x,
-                    is_sprite0: spr == 0,
-                };
+                let pat_row = (((cell_pat << 6) & 0x7FFF) + row_in_cell) as u16;
+                cells[cell_count] =
+                    SpriteCell { x: (raw_x + (cx as i32) * 16) as i16, pat_row, pal_base, flags };
                 cell_count += 1;
             }
             if overflow {
@@ -579,48 +636,107 @@ impl Vdc {
             self.irq_pending = true;
         }
 
-        if cell_count == 0 {
+        if cell_count == 0 || disp_w == 0 {
             return;
         }
 
-        // Per-pixel sprite occupancy flags: bit 0 = sprite drawn, bit 1 = sprite #0 drawn.
-        let mut spr_hit = [0u8; 512];
+        let vram = &self.vram[..0x8000];
+        let spr_hit = &mut self.spr_hit[..disp_w];
+        spr_hit.fill(0);
         let mut collision = false;
 
         for cell in &cells[..cell_count] {
-            let p0 = self.vram[(cell.pat_addr + cell.row_in_cell) & 0x7FFF];
-            let p1 = self.vram[(cell.pat_addr + 16 + cell.row_in_cell) & 0x7FFF];
-            let p2 = self.vram[(cell.pat_addr + 32 + cell.row_in_cell) & 0x7FFF];
-            let p3 = self.vram[(cell.pat_addr + 48 + cell.row_in_cell) & 0x7FFF];
+            let cell_x = i32::from(cell.x);
+            if cell_x + 16 <= 0 || cell_x >= disp_w as i32 {
+                continue;
+            }
 
-            for px in 0..16i32 {
-                let sx = cell.x + px;
-                if sx < 0 || (sx as usize) >= disp_w {
-                    continue;
-                }
-                let bit = if cell.flip_x { px as u32 } else { (15 - px) as u32 };
-                let c = ((p0 >> bit) & 1)
-                    | (((p1 >> bit) & 1) << 1)
-                    | (((p2 >> bit) & 1) << 2)
-                    | (((p3 >> bit) & 1) << 3);
-                if c == 0 {
-                    continue;
-                }
-                let ux = sx as usize;
-                let prev = spr_hit[ux];
-                if cell.is_sprite0 {
-                    spr_hit[ux] |= 3;
-                } else {
-                    if (prev & 2) != 0 {
-                        collision = true;
-                    }
-                    if (prev & 1) != 0 {
+            let pat_row = usize::from(cell.pat_row);
+            let p0 = vram[pat_row];
+            let p1 = vram[pat_row + 16];
+            let p2 = vram[pat_row + 32];
+            let p3 = vram[pat_row + 48];
+            let any = p0 | p1 | p2 | p3;
+            if any == 0 {
+                continue;
+            }
+
+            let flip_x = (cell.flags & 2) != 0;
+            let (p0, p1, p2, p3, any) = if flip_x {
+                (
+                    p0.reverse_bits(),
+                    p1.reverse_bits(),
+                    p2.reverse_bits(),
+                    p3.reverse_bits(),
+                    any.reverse_bits(),
+                )
+            } else {
+                (p0, p1, p2, p3, any)
+            };
+
+            let start_px = (-cell_x).max(0) as usize;
+            let end_px = ((disp_w as i32) - cell_x).min(16) as usize;
+            let base_x = (cell_x + start_px as i32) as usize;
+            let len = end_px - start_px;
+
+            let mut dots = [0u8; 16];
+            if start_px < 8 && (any >> 8) != 0 {
+                dots[..8].copy_from_slice(
+                    &planes4([(p0 >> 8) as u8, (p1 >> 8) as u8, (p2 >> 8) as u8, (p3 >> 8) as u8])
+                        .to_le_bytes(),
+                );
+            }
+            if end_px > 8 && (any & 0xFF) != 0 {
+                dots[8..].copy_from_slice(
+                    &planes4([p0 as u8, p1 as u8, p2 as u8, p3 as u8]).to_le_bytes(),
+                );
+            }
+
+            let fg = (cell.flags & 1) != 0;
+            let is_sprite0 = (cell.flags & 4) != 0;
+            let pal_base = cell.pal_base;
+            let hit_slice = &mut spr_hit[base_x..base_x + len];
+            let out_slice = &mut out[base_x..base_x + len];
+            let dot_slice = &dots[start_px..end_px];
+
+            if is_sprite0 {
+                for ((&c, hit), out_px) in
+                    dot_slice.iter().zip(hit_slice.iter_mut()).zip(out_slice.iter_mut())
+                {
+                    if c == 0 {
                         continue;
                     }
-                    spr_hit[ux] |= 1;
+                    *hit |= 3;
+                    if fg || !out_px.opaque {
+                        *out_px = VdcPixel {
+                            index: pal_base | u16::from(c),
+                            is_sprite: true,
+                            opaque: true,
+                        };
+                    }
                 }
-                if cell.fg || !out[ux].opaque {
-                    out[ux] = VdcPixel { index: cell.pal_base | c, is_sprite: true, opaque: true };
+            } else {
+                for ((&c, hit), out_px) in
+                    dot_slice.iter().zip(hit_slice.iter_mut()).zip(out_slice.iter_mut())
+                {
+                    if c == 0 {
+                        continue;
+                    }
+                    let prev = *hit;
+                    if prev != 0 {
+                        if (prev & 2) != 0 {
+                            collision = true;
+                        }
+                        continue;
+                    }
+                    *hit = 1;
+                    if fg || !out_px.opaque {
+                        *out_px = VdcPixel {
+                            index: pal_base | u16::from(c),
+                            is_sprite: true,
+                            opaque: true,
+                        };
+                    }
                 }
             }
         }
