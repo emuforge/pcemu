@@ -17,6 +17,18 @@ const STEP_TABLE: [i32; 49] = [
 /// OKI MSM5205 step-index adjustment per 3-bit magnitude (`0..=7`).
 const INDEX_DELTA: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
 
+/// Precomputed per-44.1kHz-sample ADPCM phase increments for all 16 divider values (`$180E`).
+const PHASE_INC: [f64; 16] = {
+    let mut table = [0.0; 16];
+    let mut f = 0usize;
+    while f < 16 {
+        let adpcm_hz = 32_000.0 / (16 - f) as f64;
+        table[f] = adpcm_hz / SAMPLE_RATE as f64;
+        f += 1;
+    }
+    table
+};
+
 /// Complete state of the CD-ROM² OKI MSM5205 ADPCM unit and 64 KB sample RAM.
 #[derive(Clone, Debug)]
 pub struct Adpcm {
@@ -234,8 +246,7 @@ impl Adpcm {
         if !self.playing {
             return 0;
         }
-        let adpcm_hz = 32_000.0 / f64::from(16 - self.freq);
-        self.sample_phase += adpcm_hz / f64::from(SAMPLE_RATE);
+        self.sample_phase += PHASE_INC[usize::from(self.freq & 0x0F)];
         while self.sample_phase >= 1.0 {
             self.sample_phase -= 1.0;
             if !self.low_nibble {

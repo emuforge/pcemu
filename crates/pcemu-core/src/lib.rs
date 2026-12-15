@@ -559,4 +559,235 @@ mod tests {
         vpc.write(6, 0x00);
         assert!(!vpc.st_vdc2);
     }
+
+    #[test]
+    fn vdc_bg_edge_tile_peeling_matches_bit_by_bit_reference_for_all_scroll_and_widths() {
+        let mut vdc = vdc::Vdc::new();
+        vdc.regs[0x05] = vdc::cr::BB;
+        // 32x32 map, place distinct 4bpp patterns in tiles 1..=16 (tile 0 stays all-zero).
+        vdc.regs[0x09] = 0x0000;
+        for tile in 1u16..=16 {
+            let pat = usize::from(tile) << 4;
+            for row in 0..8usize {
+                vdc.vram[pat + row] = tile.wrapping_mul(0x1357) ^ (row as u16 * 0x2468);
+                vdc.vram[pat + 8 + row] = tile.wrapping_mul(0x369C) ^ (row as u16 * 0x1111);
+            }
+        }
+        for (tx, slot) in vdc.vram.iter_mut().enumerate().take(32) {
+            let tile = if tx % 5 == 0 { 0u16 } else { ((tx % 16) + 1) as u16 };
+            let pal = ((tx % 16) as u16) << 12;
+            *slot = pal | tile;
+        }
+        vdc.regs[0x0C] = 0x0F02;
+        vdc.regs[0x0D] = 0x00EF;
+        vdc.regs[0x0B] = 0x041F; // HDW=31 -> 256px
+
+        for fine_x in 0..8u16 {
+            for &max_w in &[13usize, 16, 253, 256, 264] {
+                vdc.regs[0x07] = 16 + fine_x;
+                vdc.regs[0x08] = 3; // fine_y = 3
+                vdc.start_frame();
+                let mut line =
+                    vec![vdc::VdcPixel { index: 99, is_sprite: true, opaque: true }; max_w];
+                let active = vdc.step_scanline(17, 262, &mut line, max_w);
+                assert_eq!(active, Some(0));
+
+                let disp_w = vdc.display_width().min(max_w);
+                let bxr = usize::from(vdc.regs[0x07] & 0x3FF);
+                for (sx, px) in line.iter().enumerate() {
+                    if sx >= disp_w {
+                        assert_eq!(*px, vdc::VdcPixel::default(), "tail fine_x={fine_x} sx={sx}");
+                        continue;
+                    }
+                    let world_x = bxr + sx;
+                    let tx = (world_x >> 3) & 31;
+                    let bit = 7 - (world_x & 7);
+                    let bat = vdc.vram[tx];
+                    let tile_idx = usize::from(bat & 0x0FFF);
+                    let pal_base = (bat >> 12) << 4;
+                    let pat = (tile_idx << 4) + 3;
+                    let w01 = vdc.vram[pat];
+                    let w23 = vdc.vram[pat + 8];
+                    let c = (((w01 as u8) >> bit) & 1)
+                        | ((((w01 >> 8) as u8 >> bit) & 1) << 1)
+                        | ((((w23 as u8) >> bit) & 1) << 2)
+                        | ((((w23 >> 8) as u8 >> bit) & 1) << 3);
+                    let expected = if c != 0 {
+                        vdc::VdcPixel {
+                            index: pal_base | u16::from(c),
+                            is_sprite: false,
+                            opaque: true,
+                        }
+                    } else {
+                        vdc::VdcPixel::default()
+                    };
+                    assert_eq!(*px, expected, "fine_x={fine_x} max_w={max_w} sx={sx}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vdc_planes4_sprites_match_bit_reference_with_flip_clip_collision_and_overflow() {
+        let mut vdc = vdc::Vdc::new();
+        vdc.regs[0x05] = vdc::cr::SB | vdc::cr::CR_IRQ | vdc::cr::OR_IRQ;
+        vdc.regs[0x0B] = 0x041F; // 256px
+        vdc.regs[0x0C] = 0x0F02;
+        vdc.regs[0x0D] = 0x00EF;
+
+        // Pattern 1 (word addr 64): row 0 has asymmetric 4-plane bits across both 8px halves.
+        let pat_addr = 64usize;
+        vdc.vram[pat_addr] = 0b1010_0101_1100_0011;
+        vdc.vram[pat_addr + 16] = 0b0110_1001_0011_1010;
+        vdc.vram[pat_addr + 32] = 0b1100_0011_0101_1100;
+        vdc.vram[pat_addr + 48] = 0b0001_1110_1000_0111;
+
+        // Sprite 0: left-clipped (x = -4 -> raw_x = 28), fg, unflipped, palette 2.
+        vdc.satb[0] = 64; // y = 0
+        vdc.satb[1] = 28; // x = -4
+        vdc.satb[2] = 1 << 1; // pat 1
+        vdc.satb[3] = 0x0080 | 2; // fg, pal 2
+
+        // Sprite 1: flipped X, overlapping sprite 0 at x = 6 (raw_x = 38) -> triggers CR.
+        vdc.satb[4] = 64;
+        vdc.satb[5] = 38; // x = 6
+        vdc.satb[6] = 1 << 1;
+        vdc.satb[7] = 0x0880 | 5; // flip_x, fg, pal 5
+
+        // Sprite 2: right-clipped at x = 250 (raw_x = 282), flipped X.
+        vdc.satb[8] = 64;
+        vdc.satb[9] = 282; // x = 250
+        vdc.satb[10] = 1 << 1;
+        vdc.satb[11] = 0x0880 | 3;
+
+        // Sprites 3..=17 (15 offscreen cells) push total to 18 cells -> triggers OR on default limit.
+        for s in 3..=17usize {
+            vdc.satb[s * 4] = 64;
+            vdc.satb[s * 4 + 1] = 400; // offscreen x = 368
+            vdc.satb[s * 4 + 2] = 1 << 1;
+            vdc.satb[s * 4 + 3] = 0x0080;
+        }
+
+        vdc.start_frame();
+        let mut line = [vdc::VdcPixel::default(); 256];
+        assert_eq!(vdc.step_scanline(17, 262, &mut line, 256), Some(0));
+        assert_ne!(vdc.status & vdc::status::CR, 0, "sprite 0 collision must trigger");
+        assert_ne!(vdc.status & vdc::status::OR, 0, "18 cells must trigger overflow");
+
+        // Verify flipped sprite 2 pixel at x = 250 (px = 0 -> bit 0 of pattern planes).
+        let bit0 = (vdc.vram[pat_addr] & 1)
+            | ((vdc.vram[pat_addr + 16] & 1) << 1)
+            | ((vdc.vram[pat_addr + 32] & 1) << 2)
+            | ((vdc.vram[pat_addr + 48] & 1) << 3);
+        assert_eq!(
+            line[250],
+            vdc::VdcPixel { index: (256 + (3 << 4)) | bit0, is_sprite: true, opaque: true }
+        );
+
+        // Lifting sprite limit eliminates overflow for 18 cells.
+        vdc.no_sprite_limit = true;
+        vdc.status = 0;
+        vdc.start_frame();
+        let mut line2 = [vdc::VdcPixel::default(); 256];
+        assert_eq!(vdc.step_scanline(17, 262, &mut line2, 256), Some(0));
+        assert_eq!(vdc.status & vdc::status::OR, 0);
+        assert_eq!(line, line2);
+    }
+
+    #[test]
+    fn psg_cached_gains_single_wrap_and_savestate_reload_are_bit_exact() {
+        let mut psg = Psg::new();
+        // Global balance max (0xFF), channel 0 enabled, freq = 5 (tests multi-wrap),
+        // channel 1 enabled as LFO (tests LFO gain suppression on ch1), channel 2 freq = 100 (single-wrap).
+        psg.write(1, 0xFF);
+        for ch in 0..3u8 {
+            psg.write(0, ch);
+            psg.write(4, 0x00); // write waveform
+            for s in 0..32u8 {
+                psg.write(6, (s.wrapping_mul(3) + ch) & 0x1F);
+            }
+            psg.write(5, 0xF8);
+        }
+        psg.write(0, 0);
+        psg.write(2, 5);
+        psg.write(3, 0);
+        psg.write(4, 0x9F); // enable ch0, vol 31
+
+        psg.write(0, 1);
+        psg.write(2, 12);
+        psg.write(3, 0);
+        psg.write(4, 0x9F); // enable ch1
+
+        psg.write(0, 2);
+        psg.write(2, 100);
+        psg.write(3, 0);
+        psg.write(4, 0x9A); // enable ch2, vol 26
+
+        psg.write(8, 2); // LFO freq
+        psg.write(9, 0x01); // LFO active mode 1
+
+        psg.tick(30_000, false);
+        assert!(!psg.buffer.is_empty());
+
+        // Save state, reload into fresh Psg (verifying cached gain_l/gain_r/active_mask rebuild),
+        // and confirm both produce identical output across subsequent ticks and register updates.
+        use forge_state::Stateful;
+        let mut save_io = forge_state::StateIo::save();
+        psg.state(&mut save_io);
+        let bytes = save_io.into_bytes();
+
+        let mut restored = Psg::new();
+        let mut load_io = forge_state::StateIo::load(bytes);
+        restored.state(&mut load_io);
+        assert!(load_io.failed().is_none());
+
+        psg.clear_buffer();
+        restored.clear_buffer();
+        psg.tick(60_000, false);
+        restored.tick(60_000, false);
+        assert_eq!(psg.buffer, restored.buffer);
+
+        // Disabling all channels must leave active_mask clean and still decay DC filter identically.
+        for ch in 0..6u8 {
+            psg.write(0, ch);
+            psg.write(4, 0x00);
+            restored.write(0, ch);
+            restored.write(4, 0x00);
+        }
+        psg.write(9, 0x80);
+        restored.write(9, 0x80);
+        psg.clear_buffer();
+        restored.clear_buffer();
+        psg.tick(60_000, false);
+        restored.tick(60_000, false);
+        assert_eq!(psg.buffer, restored.buffer);
+    }
+
+    #[test]
+    fn cdrom_mix_audio_idle_early_return_and_adpcm_phase_lut_are_exact() {
+        let mut cd = cdrom::CdRom::detached();
+        cd.attached = true;
+        cd.cdda_peak_l = 1234;
+        cd.cdda_peak_r = 5678;
+        let mut pcm = vec![100i16, -200, 300, -400];
+        let orig = pcm.clone();
+        cd.mix_audio(&mut pcm);
+        assert_eq!(pcm, orig);
+        assert_eq!(cd.cdda_peak_l, 0);
+        assert_eq!(cd.cdda_peak_r, 0);
+
+        for freq in 0..16u8 {
+            let mut adpcm = adpcm::Adpcm::new();
+            adpcm.ram.fill(0x5A);
+            adpcm.write_addr_lo(0);
+            adpcm.write_addr_hi(0);
+            adpcm.write_control(0x18); // latch read addr and length
+            adpcm.length = 64;
+            adpcm.write_freq(freq);
+            adpcm.write_control(0x20); // start playing
+            let _ = adpcm.step_sample_44k();
+            let expected_phase = (32_000.0 / f64::from(16 - freq)) / f64::from(SAMPLE_RATE);
+            assert_eq!(adpcm.sample_phase.to_bits(), expected_phase.to_bits());
+        }
+    }
 }

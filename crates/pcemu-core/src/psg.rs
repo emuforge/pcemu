@@ -13,6 +13,8 @@ pub const SAMPLE_RATE: u32 = 44_100;
 pub const MASTER_CLOCK_HZ: f64 = 21_477_272.727_272_727;
 /// Master clock cycles per PSG tick (`21.47727 MHz / 3.579545 MHz = 6`).
 pub const MASTER_PER_PSG_TICK: u32 = 6;
+/// PSG ticks (`3.579545 MHz`) per 44.1 kHz output sample.
+const TICKS_PER_SAMPLE: f64 = (MASTER_CLOCK_HZ / MASTER_PER_PSG_TICK as f64) / SAMPLE_RATE as f64;
 
 /// Precomputed 1.5 dB/step volume table (`0` = loudest, `91` = quietest; `>= 92` = 0).
 /// Computed from `10^(-step * 1.5 / 20)` scaled to 16-bit range for 6 channels.
@@ -125,6 +127,12 @@ pub struct Psg {
     pub dc_out_r: f32,
     /// Precomputed 1.5 dB volume attenuation table.
     vol_table: [i32; 96],
+    /// Cached per-channel left gain (updated on register 1, 4, 5, 9 writes and state load).
+    gain_l: [i32; 6],
+    /// Cached per-channel right gain (updated on register 1, 4, 5, 9 writes and state load).
+    gain_r: [i32; 6],
+    /// Bitmask of channels currently producing audio (`bit i` = enabled and not used as LFO).
+    active_mask: u8,
     /// Interleaved stereo 16-bit PCM buffer for the current frame.
     pub buffer: Vec<i16>,
     /// Whether HuC6280A PSG revision behavior is selected (`false` = original HuC6280).
@@ -157,6 +165,9 @@ impl Psg {
             dc_out_l: 0.0,
             dc_out_r: 0.0,
             vol_table: build_volume_table(),
+            gain_l: [0; 6],
+            gain_r: [0; 6],
+            active_mask: 0,
             buffer: Vec::with_capacity(2048),
             rev_a: false,
         }
@@ -180,7 +191,41 @@ impl Psg {
         self.dc_in_r = 0.0;
         self.dc_out_l = 0.0;
         self.dc_out_r = 0.0;
+        self.gain_l = [0; 6];
+        self.gain_r = [0; 6];
+        self.active_mask = 0;
         self.buffer.clear();
+    }
+
+    #[inline(always)]
+    const fn lfo_active(&self) -> bool {
+        (self.lfo_ctrl & 3) != 0 && (self.lfo_ctrl & 0x80) == 0
+    }
+
+    fn recompute_channel_gain(&mut self, i: usize) {
+        let lfo_active = self.lfo_active();
+        let ch = &self.channels[i];
+        if !ch.enabled() || (i == 1 && lfo_active) {
+            self.gain_l[i] = 0;
+            self.gain_r[i] = 0;
+            self.active_mask &= !(1 << i);
+            return;
+        }
+        let global_l = usize::from(15 - ((self.global_balance >> 4) & 0x0F)) * 2;
+        let global_r = usize::from(15 - (self.global_balance & 0x0F)) * 2;
+        let vol = usize::from(31 - (ch.control & 0x1F));
+        let ch_l = usize::from(15 - ((ch.balance >> 4) & 0x0F)) * 2;
+        let ch_r = usize::from(15 - (ch.balance & 0x0F)) * 2;
+        self.gain_l[i] = self.vol_table[(vol + global_l + ch_l).min(95)];
+        self.gain_r[i] = self.vol_table[(vol + global_r + ch_r).min(95)];
+        self.active_mask |= 1 << i;
+    }
+
+    fn recompute_all_gains(&mut self) {
+        self.active_mask = 0;
+        for i in 0..6 {
+            self.recompute_channel_gain(i);
+        }
     }
 
     /// Clears the output PCM buffer at the beginning of a frame.
@@ -192,7 +237,10 @@ impl Psg {
     pub fn write(&mut self, addr: u16, val: u8) {
         match addr & 0x0F {
             0 => self.select = val & 0x07,
-            1 => self.global_balance = val,
+            1 => {
+                self.global_balance = val;
+                self.recompute_all_gains();
+            }
             2 => {
                 if let Some(ch) = self.channels.get_mut(usize::from(self.select)) {
                     ch.freq = (ch.freq & 0x0F00) | u16::from(val);
@@ -204,17 +252,21 @@ impl Psg {
                 }
             }
             4 => {
-                if let Some(ch) = self.channels.get_mut(usize::from(self.select)) {
+                let idx = usize::from(self.select);
+                if let Some(ch) = self.channels.get_mut(idx) {
                     // Writing enable=0, DDA=1 resets the waveform pointer to 0.
                     if (val & 0xC0) == 0x40 {
                         ch.wave_idx = 0;
                     }
                     ch.control = val;
+                    self.recompute_channel_gain(idx);
                 }
             }
             5 => {
-                if let Some(ch) = self.channels.get_mut(usize::from(self.select)) {
+                let idx = usize::from(self.select);
+                if let Some(ch) = self.channels.get_mut(idx) {
                     ch.balance = val;
+                    self.recompute_channel_gain(idx);
                 }
             }
             6 => {
@@ -239,6 +291,7 @@ impl Psg {
                 if (val & 0x80) != 0 {
                     self.channels[1].wave_idx = 0;
                 }
+                self.recompute_channel_gain(1);
             }
             _ => {}
         }
@@ -254,51 +307,37 @@ impl Psg {
             return;
         }
 
-        let ticks_per_sample =
-            (MASTER_CLOCK_HZ / f64::from(MASTER_PER_PSG_TICK)) / f64::from(SAMPLE_RATE);
         let lfo_mode = self.lfo_ctrl & 3;
-        let lfo_active = lfo_mode != 0 && (self.lfo_ctrl & 0x80) == 0;
+        let lfo_active = self.lfo_active();
         let lfo_shift = match lfo_mode {
             1 => 0,
             2 => 4,
             3 => 8,
             _ => 0,
         };
-
-        let global_l = usize::from(15 - ((self.global_balance >> 4) & 0x0F)) * 2;
-        let global_r = usize::from(15 - (self.global_balance & 0x0F)) * 2;
-
-        // Precompute per-channel left/right gain for this batch (avoids recomputing per tick).
-        let mut gain_l = [0i32; 6];
-        let mut gain_r = [0i32; 6];
-        for i in 0..6 {
-            let ch = &self.channels[i];
-            if !ch.enabled() || (i == 1 && lfo_active) {
-                continue;
-            }
-            let vol = usize::from(31 - (ch.control & 0x1F));
-            let ch_l = usize::from(15 - ((ch.balance >> 4) & 0x0F)) * 2;
-            let ch_r = usize::from(15 - (ch.balance & 0x0F)) * 2;
-            gain_l[i] = self.vol_table[(vol + global_l + ch_l).min(95)];
-            gain_r[i] = self.vol_table[(vol + global_r + ch_r).min(95)];
-        }
+        let active_mask = self.active_mask;
 
         let mut remaining = psg_ticks as i32;
         while remaining > 0 {
             // Find how many PSG ticks until the next output sample boundary.
-            let to_sample = ((ticks_per_sample - self.sample_accum).ceil() as i32).max(1);
+            let to_sample = ((TICKS_PER_SAMPLE - self.sample_accum).ceil() as i32).max(1);
             let step = remaining.min(to_sample);
 
-            // Advance each channel by `step` ticks.
+            // Advance each active channel by `step` ticks.
             let mut ch1_mod = 0i32;
             if lfo_active {
                 let ch1 = &mut self.channels[1];
                 let period = (ch1.effective_period() * i32::from(self.lfo_freq.max(1))).max(1);
                 ch1.counter -= step;
                 if ch1.counter <= 0 {
-                    let wraps = 1 + (-ch1.counter) / period;
-                    ch1.counter += wraps * period;
-                    ch1.wave_idx = ch1.wave_idx.wrapping_add(wraps as u8) & 0x1F;
+                    ch1.counter += period;
+                    if ch1.counter <= 0 {
+                        let wraps = 1 + (-ch1.counter) / period;
+                        ch1.counter += wraps * period;
+                        ch1.wave_idx = ch1.wave_idx.wrapping_add((wraps + 1) as u8) & 0x1F;
+                    } else {
+                        ch1.wave_idx = (ch1.wave_idx + 1) & 0x1F;
+                    }
                 }
                 let s = i32::from(ch1.wave[usize::from(ch1.wave_idx)]) - 16;
                 ch1_mod = s << lfo_shift;
@@ -307,11 +346,11 @@ impl Psg {
             let mut out_l = 0i32;
             let mut out_r = 0i32;
 
-            for i in 0..6 {
+            let mut mask = active_mask;
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
                 let ch = &mut self.channels[i];
-                if !ch.enabled() || (i == 1 && lfo_active) {
-                    continue;
-                }
 
                 if i >= 4 && ch.noise_enabled() {
                     let nf = i32::from(ch.noise_ctrl & 0x1F);
@@ -338,16 +377,21 @@ impl Psg {
                     }
                     ch.counter -= step;
                     if ch.counter <= 0 {
-                        let wraps = 1 + (-ch.counter) / period;
-                        ch.counter += wraps * period;
-                        ch.wave_idx = ch.wave_idx.wrapping_add(wraps as u8) & 0x1F;
+                        ch.counter += period;
+                        if ch.counter <= 0 {
+                            let wraps = 1 + (-ch.counter) / period;
+                            ch.counter += wraps * period;
+                            ch.wave_idx = ch.wave_idx.wrapping_add((wraps + 1) as u8) & 0x1F;
+                        } else {
+                            ch.wave_idx = (ch.wave_idx + 1) & 0x1F;
+                        }
                     }
                     ch.sample = ch.wave[usize::from(ch.wave_idx)];
                 }
 
                 let centered = i32::from(ch.sample) - 16;
-                out_l += centered * gain_l[i];
-                out_r += centered * gain_r[i];
+                out_l += centered * self.gain_l[i];
+                out_r += centered * self.gain_r[i];
             }
 
             self.mix_left += i64::from(out_l) * i64::from(step);
@@ -356,8 +400,8 @@ impl Psg {
             self.sample_accum += f64::from(step);
             remaining -= step;
 
-            if self.sample_accum >= ticks_per_sample {
-                self.sample_accum -= ticks_per_sample;
+            if self.sample_accum >= TICKS_PER_SAMPLE {
+                self.sample_accum -= TICKS_PER_SAMPLE;
                 let denom = i64::from(self.mix_count.max(1));
                 let raw_l = (self.mix_left / denom) as f32;
                 let raw_r = (self.mix_right / denom) as f32;
@@ -428,6 +472,7 @@ impl Stateful for Psg {
             self.dc_in_r = f32::from_bits(dc[1]);
             self.dc_out_l = f32::from_bits(dc[2]);
             self.dc_out_r = f32::from_bits(dc[3]);
+            self.recompute_all_gains();
         });
     }
 }

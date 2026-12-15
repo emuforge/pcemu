@@ -685,6 +685,13 @@ impl CdRom {
         if !self.attached {
             return;
         }
+        let adpcm_idle = !self.adpcm.playing;
+        let cdda_idle = self.cdda_mode == CddaMode::Stopped || self.cdda_paused;
+        if adpcm_idle && cdda_idle {
+            self.cdda_peak_l = 0;
+            self.cdda_peak_r = 0;
+            return;
+        }
         let mut peak_l = 0u16;
         let mut peak_r = 0u16;
 
