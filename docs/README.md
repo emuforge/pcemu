@@ -30,6 +30,8 @@ pages.
   scanline execution order, physical memory map, bus fast paths, and lazy catch-up.
 - **[Savestates](savestates.md)**: `forge-state` file wrapper, ordered nested section table,
   save/load validation, versioning, and limitations.
+- **[Performance](performance.md)**: bit-exact VDC, framebuffer, PSG, and CD-ROM2 optimizations and
+  measured core benchmarks.
 - **[How it was made](how-it-was-made.md)**: owner decisions, agent work, from-scratch hardware
   implementation, System Card boundary methodology, and caveats.
 

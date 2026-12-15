@@ -33,8 +33,11 @@ project (`SingleStepTests/huc6280`). Full source boundaries and credits are in
   Sector 1 IPL splash loader, `"HUBM"` 2 KB BRAM filesystem, and an original 16x16 / 12x12 bitmap
   font renderer for `EX_GETFNT` ([System Card replacement](hw/system-card.md)).
 - **Fast deterministic execution.** Instruction prefetch, precomputed 8 KB HuCard bank offset
-  tables, dedicated HuCard and CD-ROM2 bus fast paths, pure-memory wait-loop skipping, and lazy
-  PSG catch-up with versioned `forge-state` savestates ([Savestates](savestates.md)).
+  tables, dedicated HuCard and CD-ROM2 bus fast paths, pure-memory wait-loop skipping, `planes4`
+  VDC tile and sprite rendering, direct-to-framebuffer scanlines, and cached lazy PSG/CD-ROM2 audio
+  with versioned `forge-state` savestates ([Savestates](savestates.md)). Across 14 HuCard and
+  CD-ROM2 benchmarks on a desktop CPU, the optimized core ran in 0.77 of its earlier time (1.30x
+  geomean speedup, zero frame diffs; [Performance](performance.md)).
 - **Shared emuforge app, front ends, and default-built extras.** Standalone app on `forge-app`
   with ten savestate slots, fast forward, dual-exported libretro + `forge-c` v0.2 core with
   controller assets, WebAssembly core, and default-built extras (off by default): deterministic
