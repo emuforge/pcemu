@@ -45,7 +45,7 @@ followed by the CI report. Published files (shown with `<prefix>` = `pcemu-<comm
 Each artifact carries a GitHub build provenance attestation:
 
 ```sh
-gh attestation verify <file> --repo emuforge/pcemu
+gh attestation verify <file> --repo emuforge/pcemu --signer-repo emuforge/forge
 ```
 
 `pcemu --version` prints the version or commit the binary was built from.
