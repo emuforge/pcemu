@@ -16,19 +16,19 @@ homepage = "https://emuforge.org/emulators/pcemu/"
 publish = false
 
 [workspace.dependencies]
-forge-state = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-app = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-disc = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-planar = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-firmware = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-wasm = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-sweep = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-extra-autofire = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-extra-ntsc = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
-forge-extra-speed = { git = "https://github.com/emuforge/forge", rev = "4f4866e2e187eb2cc2034e2e0168a51b2cdcac38" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-planar = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-wasm = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-sweep = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-autofire = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-ntsc = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-overscan = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
+forge-extra-speed = { git = "https://github.com/emuforge/forge", rev = "b70174f32f262a86980924cce6dbfa5cb117ac57" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
