@@ -128,6 +128,16 @@ pub struct CdRom {
     pub cdda_peak_r: u16,
     /// Sense key for `REQUEST SENSE` (`0x03`).
     pub sense_key: u8,
+    /// Next disc LBA for continuous `AD_CPLAY` (`$E03F`) streaming beyond 64 KB.
+    pub adpcm_stream_lba: u32,
+    /// Remaining sectors to stream for continuous `AD_CPLAY`.
+    pub adpcm_stream_rem: u32,
+    /// Whether continuous `AD_CPLAY` streaming is currently active.
+    pub adpcm_stream_active: bool,
+    /// Remaining video frames to yield inside paced built-in `CD_READ` (`$E009`).
+    pub cd_read_wait_frames: u8,
+    /// Saved `[A, X, Y, P]` registers restored when paced built-in `CD_READ` returns.
+    pub cd_read_saved: [u8; 4],
     /// Optional CD-DA mix volume percentage (`100` = stock balance, not serialized).
     pub cdda_volume: u16,
     /// Optional ADPCM mix volume percentage (`100` = stock balance, not serialized).
@@ -182,6 +192,11 @@ impl CdRom {
             cdda_peak_l: self.cdda_peak_l,
             cdda_peak_r: self.cdda_peak_r,
             sense_key: self.sense_key,
+            adpcm_stream_lba: self.adpcm_stream_lba,
+            adpcm_stream_rem: self.adpcm_stream_rem,
+            adpcm_stream_active: self.adpcm_stream_active,
+            cd_read_wait_frames: self.cd_read_wait_frames,
+            cd_read_saved: self.cd_read_saved,
             cdda_volume: self.cdda_volume,
             adpcm_volume: self.adpcm_volume,
             speed_multiplier: self.speed_multiplier,
@@ -227,6 +242,11 @@ impl CdRom {
             cdda_peak_l: 0,
             cdda_peak_r: 0,
             sense_key: 0,
+            adpcm_stream_lba: 0,
+            adpcm_stream_rem: 0,
+            adpcm_stream_active: false,
+            cd_read_wait_frames: 0,
+            cd_read_saved: [0; 4],
             cdda_volume: 100,
             adpcm_volume: 100,
             speed_multiplier: 1,
@@ -264,6 +284,11 @@ impl CdRom {
         self.cdda_sample_idx = 588;
         self.cdda_peak_l = 0;
         self.cdda_peak_r = 0;
+        self.adpcm_stream_lba = 0;
+        self.adpcm_stream_rem = 0;
+        self.adpcm_stream_active = false;
+        self.cd_read_wait_frames = 0;
+        self.cd_read_saved = [0; 4];
         self.sense_key = 0;
     }
 
@@ -680,11 +705,47 @@ impl CdRom {
         }
     }
 
+    /// Stops any active continuous `AD_CPLAY` (`$E03F`) streaming transfer.
+    pub fn stop_adpcm_stream(&mut self) {
+        self.adpcm_stream_active = false;
+        self.adpcm_stream_rem = 0;
+    }
+
+    /// Refills the 64 KB ADPCM RAM ring buffer from disc while continuous `AD_CPLAY` streaming
+    /// is active and at least 32 KB (16 sectors) of buffer space is free.
+    pub fn refill_adpcm_stream(&mut self) {
+        if !self.adpcm_stream_active {
+            return;
+        }
+        if !self.adpcm.playing || self.adpcm_stream_rem == 0 {
+            self.adpcm_stream_active = false;
+            self.adpcm_stream_rem = 0;
+            return;
+        }
+        let mut raw = [0u8; SECTOR];
+        while self.adpcm_stream_rem > 0 && self.adpcm.length <= 0x8000 {
+            if !self.read_raw_sector(self.adpcm_stream_lba, &mut raw) {
+                self.adpcm_stream_active = false;
+                self.adpcm_stream_rem = 0;
+                break;
+            }
+            for &b in sector_user_data(&raw) {
+                self.adpcm.write_data(b);
+            }
+            self.adpcm_stream_lba += 1;
+            self.adpcm_stream_rem -= 1;
+        }
+        if self.adpcm_stream_rem == 0 {
+            self.adpcm_stream_active = false;
+        }
+    }
+
     /// Mixes CD-DA and ADPCM audio into the frame's 44.1 kHz stereo PCM buffer.
     pub fn mix_audio(&mut self, stereo_pcm: &mut [i16]) {
         if !self.attached {
             return;
         }
+        self.refill_adpcm_stream();
         let adpcm_idle = !self.adpcm.playing;
         let cdda_idle = self.cdda_mode == CddaMode::Stopped || self.cdda_paused;
         if adpcm_idle && cdda_idle {
@@ -730,6 +791,7 @@ impl CdRom {
         if !self.attached {
             return;
         }
+        self.refill_adpcm_stream();
         let adpcm_idle = !self.adpcm.playing;
         let cdda_idle = self.cdda_mode == CddaMode::Stopped || self.cdda_paused;
         if adpcm_idle && cdda_idle {
@@ -789,7 +851,7 @@ impl CdRom {
 
 impl Stateful for CdRom {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"CDRM", 1, |io, _| {
+        io.section(*b"CDRM", 2, |io, ver| {
             self.attached.state(io);
             self.super_cd.state(io);
             if self.attached {
@@ -853,6 +915,19 @@ impl Stateful for CdRom {
                 self.cdda_peak_l.state(io);
                 self.cdda_peak_r.state(io);
                 self.sense_key.state(io);
+                if ver >= 2 {
+                    self.adpcm_stream_lba.state(io);
+                    self.adpcm_stream_rem.state(io);
+                    self.adpcm_stream_active.state(io);
+                    self.cd_read_wait_frames.state(io);
+                    self.cd_read_saved.state(io);
+                } else if io.loading() {
+                    self.adpcm_stream_lba = 0;
+                    self.adpcm_stream_rem = 0;
+                    self.adpcm_stream_active = false;
+                    self.cd_read_wait_frames = 0;
+                    self.cd_read_saved = [0; 4];
+                }
             }
         });
     }

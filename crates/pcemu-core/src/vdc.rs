@@ -365,6 +365,15 @@ impl Vdc {
         self.latch_horizontal_timing();
     }
 
+    /// Returns the scanline index at which VBlank (`VD_IRQ`) triggers for the current latched
+    /// vertical timing and `total_lines`.
+    #[must_use]
+    pub fn vblank_line(&self, total_lines: u16) -> u16 {
+        let v_start = (self.latched_vsw + self.latched_vds).clamp(14, 48);
+        let v_height = (self.latched_vdw + 1).min(242);
+        (v_start + v_height).min(total_lines - 1)
+    }
+
     /// Advances the VDC by one scanline (`scanline` in `0..262|263`), firing `RCR`, `VD`, and
     /// `DS` interrupts as appropriate, and renders the visible line into `out` if this scanline
     /// falls inside the active display window.

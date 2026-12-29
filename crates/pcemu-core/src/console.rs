@@ -6,6 +6,7 @@ use pce_huc6280::{Bus, Huc6280, irq};
 use crate::arcade::ArcadeCard;
 use crate::cdrom::CdRom;
 use crate::disc::Disc;
+use crate::grp_bios::GrpBios;
 use crate::hucard::{Bram, HuCard};
 use crate::input::{Input, Joypad, Region};
 use crate::psg::{MASTER_CLOCK_HZ, Psg, SAMPLE_RATE};
@@ -88,6 +89,7 @@ pub(crate) struct Hardware {
     pub(crate) vpc: Vpc,
     pub(crate) psg: Psg,
     pub(crate) psg_driver: PsgDriver,
+    pub(crate) grp_bios: GrpBios,
     pub(crate) joypad: Joypad,
     pub(crate) cdrom: CdRom,
     pub(crate) arcade: ArcadeCard,
@@ -588,6 +590,7 @@ impl Console {
             vpc: Vpc::new(),
             psg,
             psg_driver: PsgDriver::new(),
+            grp_bios: GrpBios::new(),
             joypad,
             cdrom,
             arcade,
@@ -639,6 +642,7 @@ impl Console {
         self.hw.vpc.reset();
         self.hw.psg.reset();
         self.hw.psg_driver.reset();
+        self.hw.grp_bios.reset();
         self.hw.joypad.reset();
         self.hw.cdrom.reset();
         self.hw.arcade.reset();
@@ -749,6 +753,8 @@ impl Console {
                             if phys == syscard::RESET_STUB_PHYS {
                                 syscard::boot_disc(cpu, bus.0);
                                 Some(18)
+                            } else if phys == syscard::CD_WAIT_STUB_PHYS {
+                                if syscard::finish_cd_wait(cpu, bus.0) { Some(18) } else { None }
                             } else if (syscard::STUB_PHYS_BASE
                                 ..syscard::STUB_PHYS_BASE + syscard::NUM_ENTRIES as u32)
                                 .contains(&phys)
@@ -773,6 +779,10 @@ impl Console {
                 None
             };
 
+            if scanline == self.hw.vdc.vblank_line(total_lines) {
+                self.hw.cdrom.cd_read_wait_frames =
+                    self.hw.cdrom.cd_read_wait_frames.saturating_sub(1);
+            }
             if !self.hw.headless
                 && let Some(y) = active1.or(active2)
                 && y < 242
@@ -1047,6 +1057,12 @@ impl Console {
                             spent += 18;
                             self.hw.frame_master += 18;
                             continue;
+                        } else if phys == syscard::CD_WAIT_STUB_PHYS
+                            && syscard::finish_cd_wait(&mut self.cpu, &mut self.hw)
+                        {
+                            spent += 18;
+                            self.hw.frame_master += 18;
+                            continue;
                         } else if (syscard::STUB_PHYS_BASE
                             ..syscard::STUB_PHYS_BASE + syscard::NUM_ENTRIES as u32)
                             .contains(&phys)
@@ -1070,8 +1086,14 @@ impl Console {
             if self.hw.system == System::SuperGrafx {
                 let _ = self.hw.vdc2.step_scanline(scanline, total_lines, &mut line2, disp_w);
             }
+            if scanline == self.hw.vdc.vblank_line(total_lines) {
+                self.hw.cdrom.cd_read_wait_frames =
+                    self.hw.cdrom.cd_read_wait_frames.saturating_sub(1);
+            }
         }
         self.hw.sync_psg();
+        let frames = std::mem::take(&mut self.hw.frame_audio_frames);
+        self.hw.cdrom.advance_audio_headless(frames);
     }
 
     /// Clones the complete console state while attaching a new handle to the same disc image.
@@ -1091,6 +1113,7 @@ impl Console {
             vpc: self.hw.vpc.clone(),
             psg: self.hw.psg.clone(),
             psg_driver: self.hw.psg_driver.clone(),
+            grp_bios: self.hw.grp_bios.clone(),
             joypad: self.hw.joypad.clone(),
             cdrom: self.hw.cdrom.clone_with_disc(disc),
             arcade: self.hw.arcade.clone(),
@@ -1162,6 +1185,10 @@ impl Console {
             if phys == syscard::RESET_STUB_PHYS {
                 syscard::boot_disc(&mut self.cpu, &mut self.hw);
                 18
+            } else if phys == syscard::CD_WAIT_STUB_PHYS
+                && syscard::finish_cd_wait(&mut self.cpu, &mut self.hw)
+            {
+                18
             } else if (syscard::STUB_PHYS_BASE
                 ..syscard::STUB_PHYS_BASE + syscard::NUM_ENTRIES as u32)
                 .contains(&phys)
@@ -1199,6 +1226,10 @@ impl Console {
                 let _ =
                     self.hw.vdc2.step_scanline(self.step_scanline, total_lines, &mut line2, disp_w);
             }
+            if self.step_scanline == self.hw.vdc.vblank_line(total_lines) {
+                self.hw.cdrom.cd_read_wait_frames =
+                    self.hw.cdrom.cd_read_wait_frames.saturating_sub(1);
+            }
             self.step_scanline += 1;
         }
 
@@ -1219,6 +1250,10 @@ impl Console {
             if self.hw.system == System::SuperGrafx {
                 let _ =
                     self.hw.vdc2.step_scanline(self.step_scanline, total_lines, &mut line2, disp_w);
+            }
+            if self.step_scanline == self.hw.vdc.vblank_line(total_lines) {
+                self.hw.cdrom.cd_read_wait_frames =
+                    self.hw.cdrom.cd_read_wait_frames.saturating_sub(1);
             }
             self.step_scanline += 1;
         }
@@ -1361,7 +1396,7 @@ impl Console {
         let mut check_io = StateIo::load(bytes.to_vec());
         let mut sys_byte = u8::from(self.hw.system == System::SuperGrafx);
         let mut cd_flag = self.hw.cdrom.attached;
-        check_io.section(*b"PCE0", 2, |io, _| {
+        check_io.section(*b"PCE0", 3, |io, _| {
             sys_byte.state(io);
             cd_flag.state(io);
         });
@@ -1384,7 +1419,7 @@ impl Console {
 
 impl Stateful for Console {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"PCE0", 2, |io, ver| {
+        io.section(*b"PCE0", 3, |io, ver| {
             let mut sys_byte = u8::from(self.hw.system == System::SuperGrafx);
             sys_byte.state(io);
             let mut cd_flag = self.hw.cdrom.attached;
@@ -1414,6 +1449,11 @@ impl Stateful for Console {
                 self.hw.psg_driver.state(io);
             } else if io.loading() {
                 self.hw.psg_driver.reset();
+            }
+            if ver >= 3 {
+                self.hw.grp_bios.state(io);
+            } else if io.loading() {
+                self.hw.grp_bios.reset();
             }
         });
     }

@@ -12,6 +12,7 @@ pub mod cdrom;
 pub mod console;
 pub mod disc;
 pub mod font;
+pub mod grp_bios;
 pub mod hucard;
 pub mod input;
 pub mod psg;
@@ -985,5 +986,196 @@ mod tests {
         let vram = console.vram_bytes();
         // Destination word $0200 = byte offset $0400 (2 words = $1234, $5678).
         assert_eq!(&vram[0x0400..0x0404], &[0x34, 0x12, 0x78, 0x56]);
+    }
+
+    #[test]
+    fn syscard_ad_cplay_streams_past_64kb_and_roundtrips_savestate() {
+        struct StreamDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for StreamDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 64 }]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                let user = &mut bytes[16..2064];
+                match sector {
+                    1 => {
+                        user[0..13].copy_from_slice(&[
+                            0, 0, 2, 1, 0x00, 0x40, 0x00, 0x40, 0x80, 0x81, 0x82, 0x83, 0x84,
+                        ]);
+                        true
+                    }
+                    2 => {
+                        user[..self.ipl_code.len()].copy_from_slice(&self.ipl_code);
+                        true
+                    }
+                    4..=43 => {
+                        // Alternating non-zero MSM5205 nibbles across 40 sectors (80 KB > 64 KB RAM).
+                        for (i, b) in user.iter_mut().enumerate() {
+                            *b = if (i & 1) == 0 { 0x3B } else { 0xC4 };
+                        }
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+
+        // Call AD_CPLAY ($E03F) with 40 sectors (80 KB) from LBA 4 at 16 kHz (_dh = $0E = 14).
+        // At 16 kHz (8000 bytes/s), 64 KB is ~8.19s (491 frames) and 80 KB is ~10.24s (614 frames).
+        // Use 32 kHz (_dh = $0F = 15 -> 16000 bytes/s): 64 KB is ~4.10s (246 frames) and 80 KB is
+        // ~5.12s (307 frames), so frame 260 is squarely inside the streamed >64 KB tail!
+        #[rustfmt::skip]
+        let ipl: Vec<u8> = vec![
+            0xA9, 40,   0x85, 0xF8, // _al = 40 sectors
+            0xA9, 0x00, 0x85, 0xF9, // _ah = 0
+            0xA9, 0x00, 0x85, 0xFA, // _bl = 0
+            0xA9, 0x00, 0x85, 0xFC, // _cl = 0
+            0xA9, 0x00, 0x85, 0xFD, // _ch = 0
+            0xA9, 0x04, 0x85, 0xFE, // _dl = 4 (LBA 4)
+            0xA9, 0x0F, 0x85, 0xFF, // _dh = 15 (32 kHz -> 16 KB/s)
+            0x20, 0x3F, 0xE0,       // JSR AD_CPLAY
+            0x85, 0x40,             // STA $40 (0 = ok)
+            0x80, 0xFE,             // BRA -2
+        ];
+
+        let mut console =
+            Console::load_disc(Box::new(StreamDisc { ipl_code: ipl }), Settings::default())
+                .unwrap();
+
+        // Run to frame 120 (mid-stream, before refill completes) and snapshot savestate.
+        for _ in 0..120 {
+            console.run_frame(Input::default());
+        }
+        assert_eq!(console.ram()[0x40], 0);
+        let saved = console.save_state();
+
+        // Continue past 64 KB (frames 120..280) and verify non-zero ADPCM audio at frames 260..280.
+        let mut tail_peak = 0i32;
+        for f in 120..280 {
+            console.run_frame(Input::default());
+            if f >= 260 {
+                for &s in console.audio() {
+                    tail_peak = tail_peak.max(i32::from(s).abs());
+                }
+            }
+        }
+        assert!(tail_peak > 100, "AD_CPLAY must keep streaming past 64 KB (peak={tail_peak})");
+        let audio_at_280 = console.audio().to_vec();
+
+        // Reload mid-stream savestate at frame 120 and verify bit-exact replay through frame 280.
+        console.load_state(&saved).unwrap();
+        for _ in 120..280 {
+            console.run_frame(Input::default());
+        }
+        assert_eq!(console.audio(), audio_at_280.as_slice());
+
+        // Run past 80 KB (frames 280..360) and verify playback stops cleanly to silence.
+        for _ in 280..360 {
+            console.run_frame(Input::default());
+        }
+        assert!(console.audio().iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn syscard_paced_cd_read_irq1_chain_e3b8_e509_and_grp_bios_work() {
+        struct PacedDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for PacedDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 20 }]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                let user = &mut bytes[16..2064];
+                match sector {
+                    1 => {
+                        user[0..13].copy_from_slice(&[
+                            0, 0, 2, 1, 0x00, 0x40, 0x00, 0x40, 0x80, 0x81, 0x82, 0x83, 0x84,
+                        ]);
+                        true
+                    }
+                    2 => {
+                        user[..self.ipl_code.len()].copy_from_slice(&self.ipl_code);
+                        true
+                    }
+                    4..=10 => {
+                        user.fill(0x5A);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+
+        // Custom IRQ1 handler at $4080:
+        //   INC $50; JSR $E509; JMP ($2060) [saved boot $2202 = IRQ1_BUILTIN]
+        // Main IPL at $4000:
+        //   1. Save boot $2202/$2203 into $2060/$2061, install $4080 via EX_SETVEC(1), set $20F5=$02.
+        //   2. Queue a VCE color command ($221F=2, $2222=0, $2225=0) so $E509 clears $221F.
+        //   3. Call CD_READ ($E009) for 4 sectors -> $5000; record $50 count right after CD_READ in $52
+        //      and return regs A/X/Y in $53/$54/$55.
+        //   4. Call direct VSync alias `JSR $E3B8` and store $51 = $AA.
+        //   5. Call GRP_BIOS ($E0DB): GR_INIT ($1000) and GR_PSET (x=$CD, y=$05, color=$05).
+        #[rustfmt::skip]
+        let mut ipl: Vec<u8> = vec![
+            // Save original $2202/$2203 -> $2060/$2061
+            0xAD, 0x02, 0x22, 0x85, 0x60,
+            0xAD, 0x03, 0x22, 0x85, 0x61,
+            // EX_SETVEC(A=1, X=$80, Y=$40) and enable user IRQ1 ($20F5 = $02)
+            0xA9, 0x01, 0xA2, 0x80, 0xA0, 0x40, 0x20, 0x5D, 0xE0,
+            0xA9, 0x02, 0x85, 0xF5,
+            // Queue $221F = 2 (zero lengths, harmless no-op that clears $221F via $E509)
+            0xA9, 0x02, 0x8D, 0x1F, 0x22,
+            // CD_READ: 4 sectors from LBA 4 -> $5000 (_dh = $01)
+            0xA9, 0x04, 0x85, 0xF8, // _al = 4
+            0xA9, 0x00, 0x85, 0xFA, // _bl = $00
+            0xA9, 0x50, 0x85, 0xFB, // _bh = $50
+            0xA9, 0x00, 0x85, 0xFC, // _cl = 0
+            0xA9, 0x00, 0x85, 0xFD, // _ch = 0
+            0xA9, 0x04, 0x85, 0xFE, // _dl = 4
+            0xA9, 0x01, 0x85, 0xFF, // _dh = 1
+            0x20, 0x09, 0xE0,       // JSR CD_READ
+            0x85, 0x53, 0x86, 0x54, 0x84, 0x55, // save A, X, Y
+            0xA5, 0x50, 0x85, 0x52, // snapshot IRQ1 count right after CD_READ returned
+            // Call $E3B8 direct VSync alias
+            0x20, 0xB8, 0xE3,
+            0xA9, 0xAA, 0x85, 0x51,
+            // GRP_BIOS GR_INIT ($1000) and GR_PSET (x=$CD, y=$05, color=$05)
+            0xA9, 0x00, 0x85, 0xF8, 0xA9, 0x10, 0x85, 0xF9, // _ax = $1000
+            0xA9, 0x00, 0x85, 0xFF,                         // _dh = 0 (GR_INIT)
+            0x20, 0xDB, 0xE0,
+            0xA9, 0x05, 0x85, 0xF8, 0xA9, 0xCD, 0x85, 0xF9, // _al=y=5, _ah=x=$CD
+            0xA9, 0x05, 0x85, 0xFE, 0xA9, 0x05, 0x85, 0xFF, // _dl=color=5, _dh=5 (GR_PSET)
+            0x20, 0xDB, 0xE0,
+            0x80, 0xFE, // BRA -2
+        ];
+        assert!(ipl.len() <= 0x80);
+        ipl.resize(0x80, 0xEA);
+        // $4080: custom IRQ1 handler -> INC $50; JSR $E509; JMP ($2060)
+        ipl.extend_from_slice(&[0xE6, 0x50, 0x20, 0x09, 0xE5, 0x6C, 0x60, 0x20]);
+
+        let mut console =
+            Console::load_disc(Box::new(PacedDisc { ipl_code: ipl }), Settings::default()).unwrap();
+        for _ in 0..5 {
+            console.run_frame(Input::default());
+        }
+
+        // Custom IRQ1 ticked at least once *during* CD_READ and chained cleanly without recursing.
+        assert!(console.ram()[0x52] >= 1, "IRQ1 did not tick during paced CD_READ");
+        assert_eq!(console.ram()[0x53], 0x00); // CD_READ A
+        assert_eq!(console.ram()[0x54], 0x01); // CD_READ X
+        assert_eq!(console.ram()[0x55], 0xFF); // CD_READ Y
+        assert_eq!(console.ram()[0x021F], 0x00); // $E509 processed and cleared $221F
+        assert_eq!(console.ram()[0x51], 0xAA); // $E3B8 VSync alias returned cleanly
+        // CD_READ wrote 4 sectors of $5A into CD-RAM at $5000 (offset $1000 of bank $80).
+        assert_eq!(console.cd_ram()[0x1000], 0x5A);
+        // GRP_BIOS plotted (x=$CD, y=5) color 5 into VRAM word $1195 (byte $232A) and $119D ($233A).
+        let vram = console.vram_bytes();
+        assert_eq!(vram[0x232A], 0x04);
+        assert_eq!(vram[0x233A], 0x04);
     }
 }

@@ -11,6 +11,7 @@ use crate::cdrom::{CdRom, CddaMode};
 use crate::console::Hardware;
 use crate::disc::{SECTOR, from_bcd, lba_to_bcd_msf, sector_user_data, sectors_to_bcd_msf, to_bcd};
 use crate::font;
+use crate::grp_bios;
 use crate::psg_driver;
 use crate::vdc::{cr, dcr};
 
@@ -21,6 +22,19 @@ pub const NUM_ENTRIES: usize = 77;
 pub const STUB_BASE: u16 = 0xE100;
 /// Physical address of `STUB_BASE` in System Card bank `$00`.
 pub const STUB_PHYS_BASE: u32 = 0x00_0100;
+/// Logical address of the built-in paced `CD_READ` VBlank-yield stub (`$E1FC`).
+pub const CD_WAIT_STUB: u16 = 0xE1FC;
+/// Physical address of `CD_WAIT_STUB` in System Card bank `$00` (`<= RESET_STUB_PHYS`).
+pub const CD_WAIT_STUB_PHYS: u32 = 0x00_01FC;
+/// Built-in default IRQ2 body address (post-dispatch, safe for games to chain to).
+const IRQ2_BUILTIN: u16 = 0xE224;
+/// Built-in default IRQ1 body address (post-dispatch, safe for games to chain to via saved `$2202`).
+const IRQ1_BUILTIN: u16 = 0xE420;
+/// Built-in default TIQ body address (post-dispatch, safe for games to chain to via saved `$2204`).
+const TIQ_BUILTIN: u16 = 0xE720;
+/// Built-in default NMI body address (post-dispatch, safe for games to chain to).
+const NMI_BUILTIN: u16 = 0xE2D4;
+
 /// Logical address of the built-in `RESET` boot stub (`$E200`).
 pub const RESET_STUB: u16 = 0xE200;
 /// Physical address of `RESET_STUB` in System Card bank `$00`.
@@ -162,12 +176,19 @@ pub fn build_rom() -> Vec<u8> {
     rom[0x02F3..0x02F6].copy_from_slice(&[0x6C, 0x08, 0x22]); // JMP ($2208)
     rom[0x02F6] = 0x60; // RTS
 
+    // Paced CD_READ VBlank-yield loop at $E1FC: NOP; BRA -3 (intercepted at $E1FC once
+    // `cd_read_wait_frames == 0`, allowing IRQ1/VSync/TIQ to run naturally while waiting).
+    rom[0x01FC] = 0xEA; // NOP
+    rom[0x01FD] = 0x80; // BRA -3
+    rom[0x01FE] = 0xFD;
+
     // 2. $E200: RESET stub (intercepted before execution; falls through to BRA -2 if boot fails).
     rom[0x0200] = 0xEA;
     rom[0x0201] = 0x80;
     rom[0x0202] = 0xFE;
 
     // 3. $E210: IRQ2 handler -> if ($20F5 & $01) != 0 && $2201 < $E0 { JMP ($2200) } else { RTI }
+    //    Built-in chain target at $E224 is `RTI`.
     let mut a = Asm::new();
     a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x01]); // PHA; LDA $20F5; AND #$01
     let b1 = a.branch(0xF0); // BEQ default
@@ -177,12 +198,13 @@ pub fn build_rom() -> Vec<u8> {
     a.patch(b1);
     a.patch(b2);
     a.emit(&[0x68, 0x40]); // PLA; RTI
+    debug_assert_eq!(0xE210 + a.code.len() as u16 - 1, IRQ2_BUILTIN);
     rom[0x0210..0x0210 + a.code.len()].copy_from_slice(&a.code);
 
-    // 4. $E400: IRQ1 handler.
-    //    $20F5 (irq_m) bit 1 ($02): 1 = jump directly to user ($2202), 0 = built-in System Card IRQ1.
-    //    Inside built-in IRQ1: bit 6 ($40) enables HSync ($220A), bit 4 ($10) enables VSync ($2208),
-    //    bit 7 ($80) disables EX_JOYSNS polling.
+    // 4. $E400: IRQ1 dispatcher -> jumps to user ($2202) if enabled and in RAM, else jumps to
+    //    built-in IRQ1 body at $E420 (IRQ1_BUILTIN). Putting $E420 in $2202 at boot allows games
+    //    like A.III. - A Ressha de Ikou III to save $2202 before EX_SETVEC and chain to it without
+    //    recursing back into their own user handler.
     let mut a = Asm::new();
     a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x02]); // PHA; LDA $20F5; AND #$02
     let skip_user = a.branch(0xF0); // BEQ builtin
@@ -191,8 +213,13 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x68, 0x6C, 0x02, 0x22]); // PLA; JMP ($2202)
     a.patch(skip_user);
     a.patch(skip_rom);
-    // Built-in System Card IRQ1 handler:
-    a.emit(&[0xDA, 0x5A]); // PHX; PHY
+    a.emit(&[0x68, 0x4C, (IRQ1_BUILTIN & 0xFF) as u8, (IRQ1_BUILTIN >> 8) as u8]); // PLA; JMP $E420
+    debug_assert!(a.code.len() <= 0x20);
+    rom[0x0400..0x0400 + a.code.len()].copy_from_slice(&a.code);
+
+    // Built-in System Card IRQ1 handler at $E420 (IRQ1_BUILTIN):
+    let mut a = Asm::new();
+    a.emit(&[0x48, 0xDA, 0x5A]); // PHA; PHX; PHY
     a.emit(&[0xAD, 0x00, 0x00, 0x8D, 0xF6, 0x20, 0x8D, 0x49, 0x22]); // LDA $0000; STA $20F6; STA $2249
     // Check RCR (bit 2): if set && ($20F5 & $40) != 0 && $220B < $E0 -> JSR $E2F0
     a.emit(&[0x29, 0x04]); // AND #$04
@@ -234,11 +261,13 @@ pub fn build_rom() -> Vec<u8> {
     // Restore VDC register index from $20F7, restore Y/X/A, and RTI:
     a.emit(&[0xAD, 0xF7, 0x20, 0x8D, 0x00, 0x00]); // LDA $20F7; STA $0000
     a.emit(&[0x7A, 0xFA, 0x68, 0x40]); // PLY; PLX; PLA; RTI
-    debug_assert!(a.code.len() <= 0x100);
-    rom[0x0400..0x0400 + a.code.len()].copy_from_slice(&a.code);
+    debug_assert!(a.code.len() <= 0xE0);
+    rom[0x0420..0x0420 + a.code.len()].copy_from_slice(&a.code);
 
-    // 5. $E500: TIQ handler -> if ($20F5 & $04) != 0 && $2205 < $E0 { JMP ($2204) }
-    //    else { ack $1403; if PSG driver active in TIQ mode ($20E7 == 0), JSR PSG_DRIVE; RTI }
+    // 5. $E700: TIQ dispatcher -> jumps to user ($2204) if enabled and in RAM, else jumps to
+    //    built-in TIQ body at $E720 (TIQ_BUILTIN). Kept clear of $E500..$E5FF so games that call
+    //    into the $E509 VBlank helper slot (such as A.III. - A Ressha de Ikou III) do not land
+    //    inside the TIQ handler and execute RTI on a JSR stack frame.
     let mut a = Asm::new();
     a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x04]);
     let b1 = a.branch(0xF0);
@@ -247,16 +276,40 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x68, 0x6C, 0x04, 0x22]);
     a.patch(b1);
     a.patch(b2);
+    a.emit(&[0x68, 0x4C, (TIQ_BUILTIN & 0xFF) as u8, (TIQ_BUILTIN >> 8) as u8]); // PLA; JMP $E720
+    debug_assert!(a.code.len() <= 0x20);
+    rom[0x0700..0x0700 + a.code.len()].copy_from_slice(&a.code);
+
+    // Built-in TIQ handler at $E720 (TIQ_BUILTIN):
+    let mut a = Asm::new();
+    a.emit(&[0x48]); // PHA
     a.emit(&[0x8D, 0x03, 0x14]); // STA $1403 (ack TIQ)
     a.emit(&[0xAD, 0xE7, 0x20]); // LDA $20E7 (bit 7 = stopped, bit 0 = vsync mode)
     let skip_drv = a.branch(0xD0); // BNE done (only drive on TIQ when $20E7 == 0)
     a.emit(&[0xDA, 0x5A, 0x20, 0xE1, 0xE0, 0x7A, 0xFA]); // PHX; PHY; JSR PSG_DRIVE; PLY; PLX
     a.patch(skip_drv);
     a.emit(&[0x68, 0x40]); // PLA; RTI
-    debug_assert!(a.code.len() <= 0x100);
-    rom[0x0500..0x0500 + a.code.len()].copy_from_slice(&a.code);
+    debug_assert!(a.code.len() <= 0xE0);
+    rom[0x0720..0x0720 + a.code.len()].copy_from_slice(&a.code);
+
+    // $E3B8: Direct VSync entry alias (`JMP $E07B`) for games that call `JSR $E3B8` instead of
+    // the `$E07B` jump-table slot (observed in A.III. - A Ressha de Ikou III, which calls
+    // `JSR $E3B8` with no `$E07B` calls and waits for VBlank `$2241`).
+    rom[0x03B8..0x03BB].copy_from_slice(&[0x4C, 0x7B, 0xE0]); // JMP $E07B
+
+    // $E509: VBlank color-command helper for games whose custom IRQ1 handler calls `JSR $E509`
+    // (observed in A.III. - A Ressha de Ikou III, which handles VBlank itself and expects queued
+    // $221F VCE palette transfers to run and return via RTS with registers preserved).
+    let mut ac = Asm::new();
+    ac.emit(&[0x48, 0xAD, 0x1F, 0x22]); // PHA; LDA $221F
+    let skip_cc = ac.branch(0xF0); // BEQ done
+    ac.emit(&[0xDA, 0x5A, 0x20, 0x4C, 0xE1, 0x7A, 0xFA]); // PHX; PHY; JSR $E14C; PLY; PLX
+    ac.patch(skip_cc);
+    ac.emit(&[0x68, 0x60]); // PLA; RTS
+    rom[0x0509..0x0509 + ac.code.len()].copy_from_slice(&ac.code);
 
     // 6. $E2C0: NMI handler -> if ($20F5 & $08) != 0 && $2207 < $E0 { JMP ($2206) } else { RTI }
+    //    Built-in chain target at $E2D4 is `RTI`.
     let mut a = Asm::new();
     a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x08]);
     let b1 = a.branch(0xF0);
@@ -266,6 +319,7 @@ pub fn build_rom() -> Vec<u8> {
     a.patch(b1);
     a.patch(b2);
     a.emit(&[0x68, 0x40]);
+    debug_assert_eq!(0xE2C0 + a.code.len() as u16 - 1, NMI_BUILTIN);
     rom[0x02C0..0x02C0 + a.code.len()].copy_from_slice(&a.code);
 
     // 7. Public System Card RAM base bank constants:
@@ -278,7 +332,7 @@ pub fn build_rom() -> Vec<u8> {
     rom[0x1FF5] = 0x80; // CD-ROM² RAM first physical bank ($80..=$87)
     rom[0x1FF6..0x1FF8].copy_from_slice(&0xE210u16.to_le_bytes()); // IRQ2
     rom[0x1FF8..0x1FFA].copy_from_slice(&0xE400u16.to_le_bytes()); // IRQ1
-    rom[0x1FFA..0x1FFC].copy_from_slice(&0xE500u16.to_le_bytes()); // TIQ
+    rom[0x1FFA..0x1FFC].copy_from_slice(&0xE700u16.to_le_bytes()); // TIQ
     rom[0x1FFC..0x1FFE].copy_from_slice(&0xE2C0u16.to_le_bytes()); // NMI
     rom[0x1FFE..0x2000].copy_from_slice(&RESET_STUB.to_le_bytes()); // RESET
 
@@ -316,11 +370,12 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
     cpu.irq_disable = 0;
     hw.psg_driver.reset();
 
-    // Initialize System Card interrupt vectors ($2200..$220C) to built-in defaults.
-    hw.ram[ram::IRQ2_VEC..ram::IRQ2_VEC + 2].copy_from_slice(&0xE210u16.to_le_bytes());
-    hw.ram[ram::IRQ1_VEC..ram::IRQ1_VEC + 2].copy_from_slice(&0xE400u16.to_le_bytes());
-    hw.ram[ram::TIQ_VEC..ram::TIQ_VEC + 2].copy_from_slice(&0xE500u16.to_le_bytes());
-    hw.ram[ram::NMI_VEC..ram::NMI_VEC + 2].copy_from_slice(&0xE2C0u16.to_le_bytes());
+    // Initialize System Card interrupt vectors ($2200..$220C) to post-dispatch built-in bodies
+    // so games that save $2200..$2207 before EX_SETVEC and chain to them do not recurse.
+    hw.ram[ram::IRQ2_VEC..ram::IRQ2_VEC + 2].copy_from_slice(&IRQ2_BUILTIN.to_le_bytes());
+    hw.ram[ram::IRQ1_VEC..ram::IRQ1_VEC + 2].copy_from_slice(&IRQ1_BUILTIN.to_le_bytes());
+    hw.ram[ram::TIQ_VEC..ram::TIQ_VEC + 2].copy_from_slice(&TIQ_BUILTIN.to_le_bytes());
+    hw.ram[ram::NMI_VEC..ram::NMI_VEC + 2].copy_from_slice(&NMI_BUILTIN.to_le_bytes());
     hw.ram[ram::VSYNC_VEC..ram::VSYNC_VEC + 2].copy_from_slice(&0xE2F6u16.to_le_bytes());
     hw.ram[ram::HSYNC_VEC..ram::HSYNC_VEC + 2].copy_from_slice(&0xE2F6u16.to_le_bytes());
     hw.ram[ram::IRQ_MASK] = 0x00;
@@ -719,6 +774,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 1: CD_RESET ($E003)
         1 => {
+            hw.cdrom.stop_adpcm_stream();
             hw.cdrom.reset_scsi();
             cpu.a = 0;
             set_nz(cpu, 0);
@@ -755,6 +811,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 3: CD_READ ($E009)
         3 => {
+            hw.cdrom.stop_adpcm_stream();
             let lba = read_lba_with_base(hw);
             let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
             let (count, byte_mode) = if dh == 0x00 || dh == 0xFE {
@@ -762,6 +819,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             } else {
                 (u32::from(hw.ram[usize::from(zp::AL & 0x1FFF)]), false)
             };
+            let num_sectors = if byte_mode { count.div_ceil(2048) } else { count };
             let res = cd_read_impl(cpu, hw, lba, count, byte_mode);
             cpu.a = res;
             cpu.x = 1;
@@ -772,6 +830,26 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 cpu.p &= !flag::C;
             }
             set_nz(cpu, res);
+            // Yield VBlank frame(s) so games whose IRQ1/VSync or TIQ handlers expect to tick
+            // during multi-sector CD reads (such as A.III. - A Ressha de Ikou III) stay in sync.
+            // Never wait when IRQs or VDC VBlank IRQ are disabled.
+            let irq_ok =
+                res == 0 && (cpu.p & flag::I) == 0 && (hw.vdc.regs[0x05] & cr::VD_IRQ) != 0;
+            let wait_frames = if !irq_ok || num_sectors == 0 {
+                0
+            } else if !hw.cdrom.fast_load {
+                ((num_sectors * 4) / 5).clamp(1, 45) as u8
+            } else if hw.cdrom.speed_multiplier >= 2 {
+                ((num_sectors * 4) / (5 * u32::from(hw.cdrom.speed_multiplier))).clamp(1, 15) as u8
+            } else {
+                1
+            };
+            if wait_frames > 0 {
+                hw.cdrom.cd_read_saved = [cpu.a, cpu.x, cpu.y, cpu.p];
+                hw.cdrom.cd_read_wait_frames = wait_frames;
+                cpu.pc = CD_WAIT_STUB;
+                jumped = true;
+            }
         }
         // 4: CD_SEEK ($E00C)
         4 => {
@@ -798,6 +876,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 6: CD_PLAY ($E012)
         6 => {
+            hw.cdrom.stop_adpcm_stream();
             let bh = hw.ram[usize::from(zp::BH & 0x1FFF)];
             let al = hw.ram[usize::from(zp::AL & 0x1FFF)];
             let ah = hw.ram[usize::from(zp::AH & 0x1FFF)];
@@ -951,12 +1030,14 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 16: AD_RESET ($E030)
         16 => {
+            hw.cdrom.stop_adpcm_stream();
             hw.cdrom.adpcm.reset(false);
             cpu.a = 0;
             set_nz(cpu, 0);
         }
         // 17: AD_TRANS ($E033)
         17 => {
+            hw.cdrom.stop_adpcm_stream();
             let lba = read_lba_with_base(hw);
             let sectors = u32::from(hw.ram[usize::from(zp::AL & 0x1FFF)]);
             let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
@@ -1082,6 +1163,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 20: AD_PLAY ($E03C)
         20 => {
+            hw.cdrom.stop_adpcm_stream();
             let bx = read16_zp(hw, zp::BL);
             let ax = read16_zp(hw, zp::AL);
             let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
@@ -1105,16 +1187,25 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.y = (ax >> 8) as u8;
             cpu.p &= !(flag::N | flag::V | flag::Z | flag::C);
         }
-        // 21: AD_CPLAY ($E03F) — stream ADPCM directly from CD LBA _cl:_ch:_dl, length _al:_ah:_bl
+        // 21: AD_CPLAY ($E03F) - stream ADPCM directly from CD LBA _cl:_ch:_dl, 24-bit sector
+        // count _al:_ah:_bl, frequency _dh. Preloads up to 32 sectors (64 KB) into ADPCM RAM and
+        // streams any remaining sectors via the CdRom ring-buffer refiller during playback.
         21 => {
+            hw.cdrom.cdda_mode = CddaMode::Stopped;
+            hw.cdrom.stop_adpcm_stream();
             let lba = read_lba_with_base(hw);
-            let sectors = u32::from(read16_zp(hw, zp::AL)).max(1);
+            let al = u32::from(hw.ram[usize::from(zp::AL & 0x1FFF)]);
+            let ah = u32::from(hw.ram[usize::from(zp::AH & 0x1FFF)]);
+            let bl = u32::from(hw.ram[usize::from(zp::BL & 0x1FFF)]);
+            let sectors = (al | (ah << 8) | (bl << 16)).max(1);
             let freq = hw.ram[usize::from(zp::DH & 0x1FFF)];
-            let to_load = sectors.min(32);
+            let initial = sectors.min(32);
+            hw.cdrom.adpcm.reset(false);
             hw.cdrom.adpcm.write_addr = 0;
             let mut raw = [0u8; SECTOR];
+            let mut loaded_sectors = 0u32;
             let mut loaded_bytes = 0u32;
-            for s in 0..to_load {
+            for s in 0..initial {
                 if !hw.cdrom.read_raw_sector(lba + s, &mut raw) {
                     break;
                 }
@@ -1122,16 +1213,33 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                     hw.cdrom.adpcm.write_data(b);
                     loaded_bytes += 1;
                 }
+                loaded_sectors += 1;
+            }
+            if loaded_sectors == initial && sectors > initial {
+                hw.cdrom.adpcm_stream_lba = lba + initial;
+                hw.cdrom.adpcm_stream_rem = sectors - initial;
+                hw.cdrom.adpcm_stream_active = true;
             }
             hw.cdrom.adpcm.read_addr = 0;
+            hw.cdrom.adpcm.read_dummy = 0;
             hw.cdrom.adpcm.length = loaded_bytes.max(1);
+            hw.cdrom.adpcm.half_full = hw.cdrom.adpcm.length <= 0x8000;
+            hw.cdrom.adpcm.end_reached = false;
+            hw.cdrom.adpcm.low_nibble = false;
+            hw.cdrom.adpcm.signal = 2048;
+            hw.cdrom.adpcm.step_idx = 0;
+            hw.cdrom.adpcm.sample_phase = 0.0;
             hw.cdrom.adpcm.write_freq(freq);
             hw.cdrom.adpcm.write_control(0x60); // Play + auto-stop
+            hw.ram[usize::from(zp::AL & 0x1FFF)] = 0x20;
+            hw.ram[usize::from(zp::DH & 0x1FFF)] = 0x00;
             cpu.a = 0;
-            set_nz(cpu, 0);
+            cpu.p |= flag::C;
+            cpu.p &= !(flag::N | flag::Z);
         }
         // 22: AD_STOP ($E042)
         22 => {
+            hw.cdrom.stop_adpcm_stream();
             hw.cdrom.adpcm.playing = false;
             hw.cdrom.adpcm.control &= !0x60;
             cpu.a = 0;
@@ -2030,6 +2138,10 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 }
             }
         }
+        // 73: GRP_BIOS ($E0DB) - System Card 3.0 2D bitmap/line/font graphics subsystem.
+        73 => {
+            grp_bios::dispatch(cpu, hw);
+        }
         // 74: EX_MEMOPEN ($E0DE) -> Super CD-ROM² 192 KB RAM ($68..$80):
         // Sets A=$68, X=$03, preserves Y, Carry clear (confirmed on Sapphire, Doukyuusei,
         // Bakuden, Patlabor, Shin Megami Tensei, and Yuna HuVIDEO).
@@ -2137,4 +2249,25 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         let hi = hw.read(cpu.map_addr(0x2100 | u16::from(cpu.s)));
         cpu.pc = u16::from_le_bytes([lo, hi]).wrapping_add(1);
     }
+}
+
+/// Finishes a paced built-in `CD_READ` wait when `cd_read_wait_frames == 0`, restoring saved
+/// return registers and popping the caller's `JSR` return address. Returns `true` if finished.
+pub(crate) fn finish_cd_wait(cpu: &mut Huc6280, hw: &mut Hardware) -> bool {
+    if hw.cdrom.cd_read_wait_frames > 0
+        || ((cpu.p & flag::I) == 0 && (hw.vdc.irq_pending || hw.vdc2.irq_pending))
+    {
+        return false;
+    }
+    let [a, x, y, p] = hw.cdrom.cd_read_saved;
+    cpu.a = a;
+    cpu.x = x;
+    cpu.y = y;
+    cpu.p = p;
+    cpu.s = cpu.s.wrapping_add(1);
+    let lo = hw.read(cpu.map_addr(0x2100 | u16::from(cpu.s)));
+    cpu.s = cpu.s.wrapping_add(1);
+    let hi = hw.read(cpu.map_addr(0x2100 | u16::from(cpu.s)));
+    cpu.pc = u16::from_le_bytes([lo, hi]).wrapping_add(1);
+    true
 }
