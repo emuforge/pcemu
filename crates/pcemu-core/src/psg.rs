@@ -298,14 +298,16 @@ impl Psg {
     }
 
     /// Advances the PSG by `master_cycles` ticks of the 21.47727 MHz master clock and appends
-    /// resampled stereo 44.1 kHz PCM samples to [`Psg::buffer`].
-    pub fn tick(&mut self, master_cycles: u32, headless: bool) {
+    /// resampled stereo 44.1 kHz PCM samples to [`Psg::buffer`]. Returns the number of stereo
+    /// sample frames produced (even when `headless` skips buffer writes).
+    pub fn tick(&mut self, master_cycles: u32, headless: bool) -> usize {
         let total = self.master_rem + master_cycles;
         let psg_ticks = total / MASTER_PER_PSG_TICK;
         self.master_rem = total % MASTER_PER_PSG_TICK;
         if psg_ticks == 0 {
-            return;
+            return 0;
         }
+        let mut produced = 0usize;
 
         let lfo_mode = self.lfo_ctrl & 3;
         let lfo_active = self.lfo_active();
@@ -422,8 +424,10 @@ impl Psg {
                     self.buffer.push(y_l.clamp(-32768.0, 32767.0) as i16);
                     self.buffer.push(y_r.clamp(-32768.0, 32767.0) as i16);
                 }
+                produced += 1;
             }
         }
+        produced
     }
 }
 

@@ -95,6 +95,8 @@ pub(crate) struct Hardware {
     pub(crate) frame_master: u32,
     /// Last master cycle timestamp synced to the PSG.
     pub(crate) psg_synced: u32,
+    /// Number of 44.1 kHz stereo frames produced during the current video frame (even when headless).
+    pub(crate) frame_audio_frames: usize,
     /// Extra CPU wait-state cycles accrued on VDC/VCE access.
     pub(crate) stall_cycles: u32,
     /// When true, skip framebuffer and audio sample writes (for headless speed/core checks).
@@ -111,7 +113,7 @@ impl Hardware {
     pub(crate) fn sync_psg(&mut self) {
         let delta = self.frame_master.saturating_sub(self.psg_synced);
         if delta > 0 {
-            self.psg.tick(delta, self.headless);
+            self.frame_audio_frames += self.psg.tick(delta, self.headless);
             self.psg_synced = self.frame_master;
         }
     }
@@ -591,6 +593,7 @@ impl Console {
             arcade,
             frame_master: 0,
             psg_synced: 0,
+            frame_audio_frames: 0,
             stall_cycles: 0,
             headless: false,
             watch_reads: false,
@@ -828,6 +831,7 @@ impl Console {
 
         // Flush remaining PSG cycles and mix CD-DA + ADPCM audio for the frame.
         self.hw.sync_psg();
+        let audio_frames = std::mem::take(&mut self.hw.frame_audio_frames);
         if !self.hw.headless {
             if self.psg_volume != 100 {
                 let vol = i32::from(self.psg_volume);
@@ -836,6 +840,8 @@ impl Console {
                 }
             }
             self.hw.cdrom.mix_audio(&mut self.hw.psg.buffer);
+        } else {
+            self.hw.cdrom.advance_audio_headless(audio_frames);
         }
 
         if !self.hw.headless {
@@ -1090,6 +1096,7 @@ impl Console {
             arcade: self.hw.arcade.clone(),
             frame_master: self.hw.frame_master,
             psg_synced: self.hw.psg_synced,
+            frame_audio_frames: self.hw.frame_audio_frames,
             stall_cycles: self.hw.stall_cycles,
             headless: self.hw.headless,
             watch_reads: false,
@@ -1130,6 +1137,7 @@ impl Console {
         self.hw.psg.clear_buffer();
         self.hw.frame_master = 0;
         self.hw.psg_synced = 0;
+        self.hw.frame_audio_frames = 0;
         self.hw.vdc.start_frame();
         if self.hw.system == System::SuperGrafx {
             self.hw.vdc2.start_frame();
@@ -1173,20 +1181,25 @@ impl Console {
         self.step_line_spent += ran;
         while self.step_line_spent >= MASTER_PER_SCANLINE {
             self.step_line_spent -= MASTER_PER_SCANLINE;
-            if self.step_scanline < total_lines {
-                let disp_w = self.hw.vdc.display_width().clamp(256, 512);
-                let _ =
-                    self.hw.vdc.step_scanline(self.step_scanline, total_lines, &mut line1, disp_w);
+            if self.step_scanline >= total_lines {
+                self.hw.sync_psg();
+                let frames = std::mem::take(&mut self.hw.frame_audio_frames);
+                self.hw.cdrom.advance_audio_headless(frames);
+                self.hw.frame_master = 0;
+                self.hw.psg_synced = 0;
+                self.step_scanline = 0;
+                self.hw.vdc.start_frame();
                 if self.hw.system == System::SuperGrafx {
-                    let _ = self.hw.vdc2.step_scanline(
-                        self.step_scanline,
-                        total_lines,
-                        &mut line2,
-                        disp_w,
-                    );
+                    self.hw.vdc2.start_frame();
                 }
-                self.step_scanline += 1;
             }
+            let disp_w = self.hw.vdc.display_width().clamp(256, 512);
+            let _ = self.hw.vdc.step_scanline(self.step_scanline, total_lines, &mut line1, disp_w);
+            if self.hw.system == System::SuperGrafx {
+                let _ =
+                    self.hw.vdc2.step_scanline(self.step_scanline, total_lines, &mut line2, disp_w);
+            }
+            self.step_scanline += 1;
         }
 
         // Heuristic for interrupt entry: stack grew by 3 bytes and PC jumped to a hardware vector
@@ -1211,6 +1224,8 @@ impl Console {
         }
         self.cycle_debt = self.step_line_spent;
         self.hw.sync_psg();
+        let frames = std::mem::take(&mut self.hw.frame_audio_frames);
+        self.hw.cdrom.advance_audio_headless(frames);
     }
 
     /// Cumulative master cycles run in single-stepped mode.

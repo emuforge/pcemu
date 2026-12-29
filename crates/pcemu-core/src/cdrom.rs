@@ -724,6 +724,31 @@ impl CdRom {
         let _ = (SAMPLE_RATE, SECTORS_PER_SECOND);
     }
 
+    /// Advances CD-DA and ADPCM state by `stereo_frames` 44.1 kHz frames without writing PCM
+    /// output, keeping headless runs bit-identical to audio-enabled runs.
+    pub fn advance_audio_headless(&mut self, stereo_frames: usize) {
+        if !self.attached {
+            return;
+        }
+        let adpcm_idle = !self.adpcm.playing;
+        let cdda_idle = self.cdda_mode == CddaMode::Stopped || self.cdda_paused;
+        if adpcm_idle && cdda_idle {
+            self.cdda_peak_l = 0;
+            self.cdda_peak_r = 0;
+            return;
+        }
+        let mut peak_l = 0u16;
+        let mut peak_r = 0u16;
+        for _ in 0..stereo_frames {
+            let _ = self.adpcm.step_sample_44k();
+            let (cd_l, cd_r) = self.next_cdda_sample();
+            peak_l = peak_l.max(cd_l.unsigned_abs());
+            peak_r = peak_r.max(cd_r.unsigned_abs());
+        }
+        self.cdda_peak_l = peak_l;
+        self.cdda_peak_r = peak_r;
+    }
+
     fn next_cdda_sample(&mut self) -> (i16, i16) {
         if self.cdda_mode == CddaMode::Stopped || self.cdda_paused {
             return (0, 0);
