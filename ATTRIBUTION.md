@@ -30,6 +30,13 @@ its problems here, and not to them.
   and `forge-firmware` (`docs/hw/system-card.md`). Never disassembled; none of
   the original ROM's bytes are in this repository. Only known-good SHA-1 hashes
   of System Card dumps are kept as facts for `pcemu-dev`.
+- **VL Gothic font (`VL-Gothic-Regular.ttf`):** Used by `tools/gen-font.py` to
+  generate the open-source 12x12 and 16x16 Shift-JIS / JIS X 0208 bitmap font
+  table (`crates/pcemu-core/src/font_jis.bin`) for System Card `EX_GETFNT`
+  (`$E060`). Copyright 1990-2003 Wada Laboratory, the University of Tokyo;
+  2003-2004 Electronic Font Open Laboratory (`/efont/`); 2003-2014 M+ FONTS
+  PROJECT; 2006-2014 Daisuke SUZUKI and Project Vine (BSD-3-Clause, M+Font, and
+  SazanamiFont licenses).
 
 ## What was not used
 
