@@ -9,7 +9,7 @@ use pce_huc6280::{Bus, Huc6280, flag};
 
 use crate::cdrom::{CdRom, CddaMode};
 use crate::console::Hardware;
-use crate::disc::{SECTOR, from_bcd, lba_to_bcd_msf, sector_user_data, to_bcd};
+use crate::disc::{SECTOR, from_bcd, lba_to_bcd_msf, sector_user_data, sectors_to_bcd_msf, to_bcd};
 use crate::font;
 use crate::psg_driver;
 use crate::vdc::{cr, dcr};
@@ -149,9 +149,8 @@ pub fn build_rom() -> Vec<u8> {
     av.emit(&[
         0x58, // CLI
         0xAD, 0x41, 0x22, // LDA $2241
-        0xCD, 0x41, 0x22, // CMP $2241
+        0xCD, 0x41, 0x22, // CMP $2241 (exits with A = old $2241 and N=1, Z=0, C=0)
         0xF0, 0xFB, // BEQ -5
-        0xAD, 0x41, 0x22, // LDA $2241
         0x60, // RTS
     ]);
     debug_assert!(av.code.len() <= 0x40);
@@ -512,6 +511,8 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
 /// - `$FE`: `_ax` bytes -> VRAM word address `_bx`
 /// - `$FF`: `_al` sectors -> VRAM word address `_bx`
 fn cd_read_impl(cpu: &mut Huc6280, hw: &mut Hardware, lba: u32, count: u32, byte_mode: bool) -> u8 {
+    // Hardware CD-ROM² uses a single laser head, so data reads stop active CD-DA playback.
+    hw.cdrom.cdda_mode = CddaMode::Stopped;
     let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
     let bx = read16_zp(hw, zp::BL);
     let total_bytes = if byte_mode { count as usize } else { (count as usize) * 2048 };
@@ -828,9 +829,15 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             let ah = hw.ram[usize::from(zp::AH & 0x1FFF)];
             let bl = hw.ram[usize::from(zp::BL & 0x1FFF)];
             let pos = resolve_cd_play_pos(&hw.cdrom, bh, al, ah, bl);
+            hw.cdrom.cdda_start = pos;
             hw.cdrom.cdda_lba = pos;
-            hw.cdrom.cdda_paused = (bh & 0x01) == 0;
+            hw.cdrom.cdda_end = hw.cdrom.disc_end_lba();
+            hw.cdrom.cdda_sample_idx = 588;
+            let play = (bh & 0x01) != 0;
+            hw.cdrom.cdda_paused = !play;
+            hw.cdrom.cdda_mode = if play { CddaMode::PlayOnce } else { CddaMode::Stopped };
             cpu.a = 0;
+            cpu.p |= flag::C;
             set_nz(cpu, 0);
         }
         // 8: CD_PAUSE ($E018)
@@ -858,7 +865,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 Some(t) => (t.number, t.audio, lba.saturating_sub(t.start)),
                 None => (1, false, 0),
             };
-            let (rm, rs, rf) = lba_to_bcd_msf(rel.saturating_sub(150));
+            let (rm, rs, rf) = sectors_to_bcd_msf(rel);
             let (am, as_, af) = lba_to_bcd_msf(lba);
             let st = if hw.cdrom.cdda_mode == CddaMode::Stopped {
                 3
@@ -955,19 +962,20 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             set_nz(cpu, 0);
         }
         // 18: AD_READ ($E036)
-        // _cx = ADPCM start addr, _ax = byte length, _dh = mode ($00=RAM _bx, $02..$06=bank _bl, $FF=VRAM _bx)
+        // _cx = ADPCM start addr, _ax = byte length (0 = 65536), _dh = mode ($00=RAM _bx, $02..$06=bank _bl, $FF=VRAM _bx)
         18 => {
             let cx = read16_zp(hw, zp::CL);
             let ax = read16_zp(hw, zp::AL);
+            let len = if ax == 0 { 0x1_0000usize } else { usize::from(ax) };
             let bx = read16_zp(hw, zp::BL);
             let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
             hw.cdrom.adpcm.read_addr = cx;
+            hw.cdrom.adpcm.read_dummy = 0;
             match dh {
                 0x00 => {
-                    for i in 0..ax {
-                        let b = hw.cdrom.adpcm.ram[usize::from(hw.cdrom.adpcm.read_addr)];
-                        hw.cdrom.adpcm.read_addr = hw.cdrom.adpcm.read_addr.wrapping_add(1);
-                        let phys = cpu.map_addr(bx.wrapping_add(i));
+                    for i in 0..len {
+                        let b = hw.cdrom.adpcm.read_data();
+                        let phys = cpu.map_addr(bx.wrapping_add(i as u16));
                         hw.write(phys, b);
                     }
                     let end = bx.wrapping_add(ax);
@@ -977,9 +985,8 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 0x02..=0x06 => {
                     let mut bank = hw.ram[usize::from(zp::BL & 0x1FFF)];
                     let mut off = 0u16;
-                    for _ in 0..ax {
-                        let b = hw.cdrom.adpcm.ram[usize::from(hw.cdrom.adpcm.read_addr)];
-                        hw.cdrom.adpcm.read_addr = hw.cdrom.adpcm.read_addr.wrapping_add(1);
+                    for _ in 0..len {
+                        let b = hw.cdrom.adpcm.read_data();
                         let phys = (u32::from(bank) << 13) | u32::from(off);
                         hw.write(phys, b);
                         off += 1;
@@ -994,11 +1001,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                     hw.vdc.write(2, (bx & 0xFF) as u8);
                     hw.vdc.write(3, (bx >> 8) as u8);
                     hw.vdc.write(0, 0x02);
-                    for _ in 0..(ax / 2) {
-                        let lo = hw.cdrom.adpcm.ram[usize::from(hw.cdrom.adpcm.read_addr)];
-                        hw.cdrom.adpcm.read_addr = hw.cdrom.adpcm.read_addr.wrapping_add(1);
-                        let hi = hw.cdrom.adpcm.ram[usize::from(hw.cdrom.adpcm.read_addr)];
-                        hw.cdrom.adpcm.read_addr = hw.cdrom.adpcm.read_addr.wrapping_add(1);
+                    for _ in 0..(len / 2) {
+                        let lo = hw.cdrom.adpcm.read_data();
+                        let hi = hw.cdrom.adpcm.read_data();
                         hw.vdc.write(2, lo);
                         hw.vdc.write(3, hi);
                     }
@@ -1008,6 +1013,8 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.ram[usize::from(zp::AL & 0x1FFF)] = 0;
             hw.ram[usize::from(zp::AH & 0x1FFF)] = 0;
             cpu.a = 0;
+            cpu.x = (cx & 0xFF) as u8;
+            cpu.y = (cx >> 8) as u8;
             set_nz(cpu, 0);
         }
         // 19: AD_WRITE ($E039)
@@ -1427,7 +1434,6 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             let dot = cpu.a & 0x03;
             let ctrl = (hw.vce.control & !0x03) | dot;
             hw.vce.write(0, ctrl);
-            let hdw = cpu.x.clamp(1, 64) - 1;
             let (hsr, hde, dot_mwr): (u16, u8, u8) = match dot {
                 0 => (0x0202, 0x04, 0x00), // 5.37 MHz
                 1 => (0x0302, 0x04, 0x0A), // 7.16 MHz
@@ -1438,21 +1444,29 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.ram[ram::DOT_CLOCK] = dot;
             hw.vdc.regs[0x09] = u16::from(mwr_lo);
             hw.vdc.regs[0x0A] = hsr;
-            hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
-            hw.ram[ram::SCR_W_TILES] = cpu.x;
-            if cpu.y > 0x1E {
-                // Heights above 30 tiles (240 lines) return A=1, C=1 without overwriting $2246
-                // (observed via forge-firmware on Renny Blaster and Shin Megami Tensei).
+            hw.ram[zp::VDC_REG] = 0x09;
+            if cpu.x == 0 || cpu.x > 0x40 || cpu.y > 0x1E {
+                // Out-of-range widths (>64 tiles, e.g. X=$FF in Brandish) or heights (>30 tiles,
+                // e.g. Renny Blaster and Shin Megami Tensei) return A=1, C=1 without overwriting
+                // the invalid dimension shadow in $2245/$2246.
+                if cpu.x > 0 && cpu.x <= 0x40 {
+                    let hdw = cpu.x - 1;
+                    hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
+                    hw.ram[ram::SCR_W_TILES] = cpu.x;
+                    cpu.x = hdw;
+                }
                 cpu.a = 0x01;
-                cpu.x = hdw;
                 cpu.y = dot_mwr;
                 cpu.p |= flag::C;
                 set_nz(cpu, 0x01);
             } else {
+                let hdw = cpu.x - 1;
                 let vdw = (u16::from(cpu.y.max(1)) * 8).saturating_sub(1);
+                hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
                 hw.vdc.regs[0x0C] = 0x0F02;
                 hw.vdc.regs[0x0D] = vdw;
                 hw.vdc.regs[0x0E] = 0x0003;
+                hw.ram[ram::SCR_W_TILES] = cpu.x;
                 hw.ram[ram::SCR_H_TILES] = cpu.y;
                 cpu.a = mwr_lo;
                 cpu.x = hdw;
@@ -1585,12 +1599,14 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = sat_hi;
             set_nz(cpu, sat_hi);
         }
-        // 54: EX_SATCLR ($E0A2) — clears 256 words of SATB at SAT_ADR ($2214..$2215)
+        // 54: EX_SATCLR ($E0A2) — clears 256 words of SATB at SAT_ADR ($2214..$2215) and resets
+        // SPR_IDX ($2216 = 0, confirmed via forge-firmware on Fighting Street and Cosmic Fantasy).
         54 => {
             let base = u16::from_le_bytes([hw.ram[ram::SAT_ADR], hw.ram[ram::SAT_ADR + 1]]);
             for i in 0..256u16 {
                 hw.vdc.vram[usize::from(base.wrapping_add(i) & 0x7FFF)] = 0;
             }
+            hw.ram[ram::SPR_IDX] = 0;
             hw.vdc.write(0, 0x02);
             hw.ram[zp::VDC_REG] = 0x02;
             cpu.a = 0x02;

@@ -28,11 +28,7 @@ const fn normalize_to_sjis(code: u16) -> u16 {
     let lo = (code & 0xFF) as u8;
     if hi >= 0x21 && hi <= 0x74 && lo >= 0x21 && lo <= 0x7E {
         let s1 = ((hi + 1) >> 1) + if hi < 0x5F { 0x70 } else { 0xB0 };
-        let s2 = if (hi & 1) != 0 {
-            lo + 0x1F + if lo >= 0x60 { 1 } else { 0 }
-        } else {
-            lo + 0x7E
-        };
+        let s2 = if (hi & 1) != 0 { lo + 0x1F + if lo >= 0x60 { 1 } else { 0 } } else { lo + 0x7E };
         ((s1 as u16) << 8) | (s2 as u16)
     } else {
         code

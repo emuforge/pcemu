@@ -123,7 +123,8 @@ fn builtin_wave(idx: u8) -> [u8; 32] {
                 let h2 = if (idx & 1) != 0 { 0.55 } else { 0.25 };
                 let h3 = if (idx & 2) != 0 { 0.35 } else { 0.10 };
                 let h4 = if (idx & 4) != 0 { 0.25 } else { 0.0 };
-                let sum = t.sin() + h2 * (2.0 * t).sin() + h3 * (3.0 * t).sin() + h4 * (4.0 * t).sin();
+                let sum =
+                    t.sin() + h2 * (2.0 * t).sin() + h3 * (3.0 * t).sin() + h4 * (4.0 * t).sin();
                 let norm = 1.0 + h2 + h3 + h4;
                 15.5 + 15.5 * (sum / norm)
             }
@@ -606,11 +607,7 @@ fn step_pitch_mods(cpu: &Huc6280, hw: &mut Hardware, trk: &mut TrackSlot) -> i32
                 trk.fm_ptr = trk.fm_ptr.wrapping_add(1);
                 let raw = i32::from(b as i8);
                 let shift = i32::from(trk.fm_pivot) - i32::from(trk.octave);
-                delta += if shift >= 0 {
-                    raw << shift.min(6)
-                } else {
-                    raw >> (-shift).min(6)
-                };
+                delta += if shift >= 0 { raw << shift.min(6) } else { raw >> (-shift).min(6) };
             }
         }
     }
@@ -714,11 +711,13 @@ pub(crate) fn play_song(cpu: &Huc6280, hw: &mut Hardware, song_num: u8) -> u8 {
         }
 
         let active = first_byte != 0xFF;
-        let mut slot = TrackSlot::default();
-        slot.active = active;
-        slot.pc = ch_pc;
-        slot.loop_point = ch_pc;
-        slot.wave_dirty = true;
+        let slot = TrackSlot {
+            active,
+            pc: ch_pc,
+            loop_point: ch_pc,
+            wave_dirty: true,
+            ..TrackSlot::default()
+        };
         if is_sub {
             hw.psg_driver.sub_tracks[ch] = slot;
         } else {
@@ -809,9 +808,8 @@ fn step_track_slot(cpu: &Huc6280, hw: &mut Hardware, trk: &mut TrackSlot) {
                     triggered = true;
                 } else {
                     // Tone mode: compute pitch from octave, note (1..=12), transpose, detune.
-                    let midi_like = i32::from(trk.octave) * 12
-                        + i32::from(note - 1)
-                        + i32::from(trk.transpose);
+                    let midi_like =
+                        i32::from(trk.octave) * 12 + i32::from(note - 1) + i32::from(trk.transpose);
                     let clamped = midi_like.clamp(0, 95);
                     let oct = (clamped / 12) as u8;
                     let semi = (clamped % 12) as u8;
@@ -1249,13 +1247,19 @@ mod tests {
         write_slice(
             scd,
             0x8030,
-            &[0xF8, 0x00, 0xD0, 0x02, 0xE5, 0x02, 0xDD, 0xEE, 0xE6, 0x00, 0xD5, 0xDC, 0x1E, 0xE2, 0x51, 0x81, 0xE1, 0xFF],
+            &[
+                0xF8, 0x00, 0xD0, 0x02, 0xE5, 0x02, 0xDD, 0xEE, 0xE6, 0x00, 0xD5, 0xDC, 0x1E, 0xE2,
+                0x51, 0x81, 0xE1, 0xFF,
+            ],
         );
         // SFX ch0 stream at $8050: mode 0, tempo 1, wave 0, bal FF, env 0, oct 4, vol 1F, E4 (len 1 = 2 ticks), end
         write_slice(
             scd,
             0x8050,
-            &[0xF8, 0x00, 0xD0, 0x01, 0xE5, 0x00, 0xDD, 0xFF, 0xE6, 0x00, 0xD4, 0xDC, 0x1F, 0x51, 0xFF],
+            &[
+                0xF8, 0x00, 0xD0, 0x01, 0xE5, 0x00, 0xDD, 0xFF, 0xE6, 0x00, 0xD4, 0xDC, 0x1F, 0x51,
+                0xFF,
+            ],
         );
 
         // Build a tiny test program in CD RAM bank $80 ($4000) that calls PSG_BIOS + PSG_DRIVE.

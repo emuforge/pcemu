@@ -383,6 +383,8 @@ fn main() -> ExitCode {
             let mut call_s = 0u8;
             let mut last_game_pc = 0u16;
             let mut logged = 0usize;
+            let only_entry = opts.only.map(|v| v as u16);
+            let max_logs = if only_entry.is_some() { 400 } else { 160 };
             for f in 0..opts.frames {
                 let inp = input_at(&opts.holds, f);
                 console.run_frame_observed(inp, |pc, phys, s, a, x, y, p, mpr, zp| {
@@ -392,9 +394,11 @@ fn main() -> ExitCode {
                         call_entry = pc;
                         call_from = last_game_pc;
                         call_s = s;
-                        if (0xE000..=0xE0FF).contains(&pc) {
+                        if (0xE000..=0xE0FF).contains(&pc)
+                            && only_entry.is_none_or(|want| want == pc)
+                        {
                             in_public_api = true;
-                            if logged < 160 {
+                            if logged < max_logs {
                                 println!(
                                     "f={f:03} CALL  ${call_entry:04X} from ${call_from:04X} S={s:02X} A={a:02X} X={x:02X} Y={y:02X} ZP={zp:02X?} MPR={mpr:02X?}"
                                 );
@@ -406,7 +410,7 @@ fn main() -> ExitCode {
                         last_game_pc = pc;
                         if in_public_api {
                             in_public_api = false;
-                            if logged < 160 {
+                            if logged < max_logs {
                                 println!(
                                     "f={f:03} RET-> ${pc:04X} (from ${call_entry:04X} S:{call_s:02X}->{s:02X}) A={a:02X} X={x:02X} Y={y:02X} P={p:02X} ZP={zp:02X?} MPR={mpr:02X?}"
                                 );
