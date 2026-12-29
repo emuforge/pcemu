@@ -884,4 +884,106 @@ mod tests {
         assert_eq!(cd_a.adpcm.read_addr, cd_b.adpcm.read_addr);
         assert!(!cd_b.adpcm.playing);
     }
+
+    #[test]
+    fn syscard_setdma_trig_cdstat_pcmrd_fade_and_dotmod_work() {
+        struct AudioDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for AudioDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![
+                    DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 8 },
+                    DiscTrack { number: 2, audio: true, pause: 8, start: 8, end: 300 },
+                ]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                if sector < 8 {
+                    let user = &mut bytes[16..2064];
+                    match sector {
+                        1 => {
+                            user[0..13].copy_from_slice(&[
+                                0, 0, 2, 1, 0x00, 0x40, 0x00, 0x40, 0x80, 0x81, 0x82, 0x83, 0x84,
+                            ]);
+                            true
+                        }
+                        2 => {
+                            user[..self.ipl_code.len()].copy_from_slice(&self.ipl_code);
+                            true
+                        }
+                        _ => true,
+                    }
+                } else {
+                    // Non-zero stereo PCM audio for track 2
+                    for chunk in bytes.as_chunks_mut::<4>().0 {
+                        chunk[0..2].copy_from_slice(&0x1234i16.to_le_bytes());
+                        chunk[2..4].copy_from_slice(&0x2345i16.to_le_bytes());
+                    }
+                    true
+                }
+            }
+        }
+
+        #[rustfmt::skip]
+        let ipl: Vec<u8> = vec![
+            // 1. CD_FADE preserves A=$0C
+            0xA9, 0x0C, 0x20, 0x2D, 0xE0,       // LDA #$0C; JSR CD_FADE
+            0x85, 0x40,                         // STA $40 ($0C)
+            // 2. EX_DOTMOD returns Y = A & $0F
+            0xA9, 0x0A, 0x20, 0x6C, 0xE0,       // LDA #$0A; JSR EX_DOTMOD
+            0x84, 0x41,                         // STY $41 ($0A)
+            // 3. MA_SIN(16) = $47 (X=$10), MA_COS(90) = $00 (X=$00), MA_SIN(60) = $DE
+            0xA9, 0x10, 0x20, 0xCF, 0xE0,       // LDA #$10; JSR MA_SIN
+            0x85, 0x42, 0x86, 0x43,             // STA $42 ($47); STX $43 ($10)
+            0xA9, 0x5A, 0x20, 0xD2, 0xE0,       // LDA #$5A; JSR MA_COS
+            0x85, 0x44, 0x86, 0x45,             // STA $44 ($00); STX $45 ($00)
+            0xA9, 0x3C, 0x20, 0xCF, 0xE0,       // LDA #$3C; JSR MA_SIN
+            0x85, 0x46,                         // STA $46 ($DE)
+            // 4. CD_STAT(0) idle -> $00; start CD_PLAY track 2 loop -> CD_STAT(0) busy -> $80
+            0xA9, 0x00, 0x20, 0x1B, 0xE0,       // LDA #0; JSR CD_STAT -> $00
+            0x85, 0x47,
+            0xA9, 0x02, 0x85, 0xF8,             // _al = track 2
+            0xA9, 0x80, 0x85, 0xFB,             // _bh = $80 (track)
+            0xA9, 0x81, 0x85, 0xFF,             // _dh = $81 (track loop)
+            0xA9, 0x03, 0x85, 0xFC,             // _cl = track 3
+            0x20, 0x12, 0xE0,                   // JSR CD_PLAY
+            0xA9, 0x00, 0x20, 0x1B, 0xE0,       // LDA #0; JSR CD_STAT -> $80
+            0x85, 0x48,
+            // 5. CD_PCMRD alternates channel 0/1 in A
+            0x20, 0x2A, 0xE0, 0x85, 0x49,       // JSR CD_PCMRD -> A=0
+            0x20, 0x2A, 0xE0, 0x85, 0x4A,       // JSR CD_PCMRD -> A=1
+            // 6. EX_SETDMA copies LENR+1 (2) words from $0100 to $0200 and restores $20F7 ($0F)
+            0xA9, 0x00, 0xA2, 0x01, 0x20, 0xAE, 0xE0, // EX_SETWRT $0100
+            0x13, 0x34, 0x23, 0x12,             // ST1 #$34; ST2 #$12 (word 0 = $1234)
+            0x13, 0x78, 0x23, 0x56,             // ST1 #$78; ST2 #$56 (word 1 = $5678)
+            0xA9, 0x00, 0x20, 0x9C, 0xE0,       // EX_DMAMOD 0 -> sets $20F7 = $0F
+            0xA9, 0x00, 0x85, 0xFA, 0xA9, 0x01, 0x85, 0xFB, // _bx = $0100 (SOUR)
+            0xA9, 0x01, 0x85, 0xFC, 0xA9, 0x00, 0x85, 0xFD, // _cx = $0001 (LENR -> 2 words)
+            0xA9, 0x00, 0x85, 0xFE, 0xA9, 0x02, 0x85, 0xFF, // _dx = $0200 (DESR)
+            0x20, 0xB1, 0xE0,                   // JSR EX_SETDMA -> A=$0F
+            0x85, 0x4B,
+            0x80, 0xFE,                         // BRA -2
+        ];
+
+        let mut console =
+            Console::load_disc(Box::new(AudioDisc { ipl_code: ipl }), Settings::default()).unwrap();
+        console.run_frame(Input::default());
+
+        assert_eq!(console.ram()[0x40], 0x0C);
+        assert_eq!(console.ram()[0x41], 0x0A);
+        assert_eq!(console.ram()[0x42], 0x47);
+        assert_eq!(console.ram()[0x43], 0x10);
+        assert_eq!(console.ram()[0x44], 0x00);
+        assert_eq!(console.ram()[0x45], 0x00);
+        assert_eq!(console.ram()[0x46], 0xDE);
+        assert_eq!(console.ram()[0x47], 0x00);
+        assert_eq!(console.ram()[0x48], 0x80);
+        assert_eq!(console.ram()[0x49], 0x00);
+        assert_eq!(console.ram()[0x4A], 0x01);
+        assert_eq!(console.ram()[0x4B], 0x0F);
+        let vram = console.vram_bytes();
+        // Destination word $0200 = byte offset $0400 (2 words = $1234, $5678).
+        assert_eq!(&vram[0x0400..0x0404], &[0x34, 0x12, 0x78, 0x56]);
+    }
 }

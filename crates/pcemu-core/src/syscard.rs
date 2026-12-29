@@ -848,10 +848,18 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0;
             set_nz(cpu, 0);
         }
-        // 9: CD_STAT ($E01B)
+        // 9: CD_STAT ($E01B) — A=0 checks busy (returns $80, N=1, C=1 while CD-DA is playing;
+        // $00 otherwise); A!=0 checks drive ready ($00). Confirmed on Cardangels and Bakushou.
         9 => {
-            cpu.a = 0; // Ready
-            set_nz(cpu, 0);
+            if cpu.a == 0 && hw.cdrom.cdda_mode != CddaMode::Stopped && !hw.cdrom.cdda_paused {
+                cpu.a = 0x80;
+                cpu.p |= flag::C;
+                set_nz(cpu, 0x80);
+            } else {
+                cpu.a = 0x00;
+                cpu.p &= !flag::C;
+                set_nz(cpu, 0);
+            }
         }
         // 10: CD_SUBQ ($E01E)
         10 => {
@@ -923,11 +931,16 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0;
             set_nz(cpu, 0);
         }
-        // 14: CD_PCMRD ($E02A)
+        // 14: CD_PCMRD ($E02A) — toggles L/R peak channel (like reading $1803) and returns
+        // A=channel (0=L, 1=R), X=peak lo, Y=peak hi, C=0 (confirmed on It Came from the Desert).
         14 => {
-            let peak = hw.cdrom.cdda_peak_l.max(hw.cdrom.cdda_peak_r);
-            cpu.a = (peak >> 8) as u8;
+            let right = hw.cdrom.cdda_peak_right;
+            hw.cdrom.cdda_peak_right = !right;
+            let peak = if right { hw.cdrom.cdda_peak_r } else { hw.cdrom.cdda_peak_l };
+            cpu.a = u8::from(right);
             cpu.x = (peak & 0xFF) as u8;
+            cpu.y = (peak >> 8) as u8;
+            cpu.p &= !flag::C;
             set_nz(cpu, cpu.a);
         }
         // 15: CD_FADE ($E02D) — writes A directly to CD fader ($180F), preserving A and setting NZ
@@ -1088,7 +1101,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             let ctrl = 0x20 | if (dl & 0x80) == 0 { 0x40 } else { 0x00 };
             hw.cdrom.adpcm.write_control(ctrl);
             cpu.a = 0;
-            set_nz(cpu, 0);
+            cpu.x = (ax & 0xFF) as u8;
+            cpu.y = (ax >> 8) as u8;
+            cpu.p &= !(flag::N | flag::V | flag::Z | flag::C);
         }
         // 21: AD_CPLAY ($E03F) — stream ADPCM directly from CD LBA _cl:_ch:_dl, length _al:_ah:_bl
         21 => {
@@ -1122,11 +1137,12 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0;
             set_nz(cpu, 0);
         }
-        // 23: AD_STAT ($E045) — returns A=$20 if playing else $00, X=$04 if end reached else $00.
+        // 23: AD_STAT ($E045) — returns A=$20 if playing else $00, X=$01 if ADPCM end flag
+        // ($180C bit 0) is set else $00 (confirmed on Ruin, BuilderLand, and Quiz Avenue).
         23 => {
             let playing = hw.cdrom.adpcm.playing;
             cpu.a = if playing { 0x20 } else { 0x00 };
-            cpu.x = if hw.cdrom.adpcm.end_reached { 0x04 } else { 0x00 };
+            cpu.x = if hw.cdrom.adpcm.end_reached { 0x01 } else { 0x00 };
             set_nz(cpu, cpu.a);
         }
         // 24: BM_FORMAT ($E048)
@@ -1435,19 +1451,20 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 36: EX_DOTMOD ($E06C) — updates MWR bits 3..0 (VDC VRAM/CG access width) in $2242 & reg $09
         36 => {
-            let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | (cpu.a & 0x0F);
+            let low = cpu.a & 0x0F;
+            let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | low;
             hw.ram[ram::VDC_MWR] = mwr_lo;
             hw.vdc.write(0, 0x09);
             hw.vdc.write(2, mwr_lo);
             hw.vdc.write(3, 0x00);
             hw.ram[zp::VDC_REG] = 0x09;
             cpu.a = mwr_lo;
-            cpu.y = 0;
+            cpu.y = low;
             set_nz(cpu, mwr_lo);
         }
-        // 37: EX_SCRMOD ($E06F) — A=dot clock (0..2), X=width in 8px tiles, Y=height in 8px tiles
+        // 37: EX_SCRMOD ($E06F) — A=dot clock (0..2, >2 treated as 0), X=width, Y=height in 8px tiles
         37 => {
-            let dot = cpu.a & 0x03;
+            let dot = if cpu.a <= 2 { cpu.a } else { 0 };
             let max_x = match dot {
                 0 => 0x20, // 5.37 MHz: max 32 tiles (256px)
                 1 => 0x2C, // 7.16 MHz: max 44 tiles (352px)
@@ -1710,25 +1727,26 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0x02;
             set_nz(cpu, 0x02);
         }
-        // 59: EX_SETDMA ($E0B1) — triggers VDC VRAM-to-VRAM DMA: SOUR=_bx, DESR=_dx, LENR=_cx - 1
-        // (confirmed via forge-firmware on Mahjong Sword and Super Real Mahjong PII-III Custom).
+        // 59: EX_SETDMA ($E0B1) — triggers VDC VRAM-to-VRAM DMA: SOUR=_bx, DESR=_dx, LENR=_cx
+        // (copies LENR+1 words) and restores selected VDC register from $20F7 into A (confirmed
+        // via forge-firmware on Mahjong Sword, Cosmic Fantasy 4, and Super Schwarzschild).
         59 => {
             let sour = read16_zp(hw, zp::BL);
             let desr = read16_zp(hw, zp::DL);
-            let lenr = read16_zp(hw, zp::CL).saturating_sub(1);
+            let lenr = read16_zp(hw, zp::CL);
             hw.vdc.write(0, 0x10); // SOUR
             hw.vdc.write(2, (sour & 0xFF) as u8);
             hw.vdc.write(3, (sour >> 8) as u8);
             hw.vdc.write(0, 0x11); // DESR
             hw.vdc.write(2, (desr & 0xFF) as u8);
             hw.vdc.write(3, (desr >> 8) as u8);
-            hw.vdc.write(0, 0x12); // LENR (triggers VRAM->VRAM DMA)
+            hw.vdc.write(0, 0x12); // LENR (triggers VRAM->VRAM DMA of LENR+1 words)
             hw.vdc.write(2, (lenr & 0xFF) as u8);
             hw.vdc.write(3, (lenr >> 8) as u8);
-            hw.vdc.write(0, 0x02); // Restore VWR
-            hw.ram[zp::VDC_REG] = 0x02;
-            cpu.a = 0x02;
-            set_nz(cpu, 0x02);
+            let prev_reg = hw.ram[zp::VDC_REG];
+            hw.vdc.write(0, prev_reg);
+            cpu.a = prev_reg;
+            set_nz(cpu, prev_reg);
         }
         // 60: EX_BINBCD ($E0B4)
         60 => {
@@ -1818,6 +1836,39 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.ram[usize::from(zp::CL & 0x1FFF)] = r;
             cpu.a = r;
             set_nz(cpu, r);
+        }
+        // 69: MA_SIN ($E0CF) — A=angle in degrees (0..=90), returns round(256 * sin(A)) in A
+        // (clamped to 255) and X=angle, C=0, V=0 (confirmed on Puyo Puyo CD).
+        69 => {
+            let deg = cpu.a.min(90);
+            let val = (f64::from(deg).to_radians().sin() * 256.0).round().clamp(0.0, 255.0) as u8;
+            cpu.x = deg;
+            cpu.a = val;
+            cpu.p &= !(flag::C | flag::V);
+            set_nz(cpu, val);
+        }
+        // 70: MA_COS ($E0D2) — A=angle in degrees (0..=90), returns sin(90 - A) in A and
+        // X=90-A, C=0, V=0 (confirmed on Develo Starter Kit).
+        70 => {
+            let deg = 90u8.saturating_sub(cpu.a);
+            let val = (f64::from(deg).to_radians().sin() * 256.0).round().clamp(0.0, 255.0) as u8;
+            cpu.x = deg;
+            cpu.a = val;
+            cpu.p &= !(flag::C | flag::V);
+            set_nz(cpu, val);
+        }
+        // 71: MA_ATN ($E0D5) — returns arctan(_ax / _bx) in degrees (0..=90) in A.
+        71 => {
+            let num = f64::from(read16_zp(hw, zp::AL));
+            let den = f64::from(read16_zp(hw, zp::BL));
+            let deg = if den == 0.0 {
+                if num == 0.0 { 0 } else { 90 }
+            } else {
+                (num / den).atan().to_degrees().round().clamp(0.0, 90.0) as u8
+            };
+            cpu.a = deg;
+            cpu.p &= !(flag::C | flag::V);
+            set_nz(cpu, deg);
         }
         // 72: PSG_BIOS ($E0D8) — System Card 3.0 PSG sound driver control
         72 => {
