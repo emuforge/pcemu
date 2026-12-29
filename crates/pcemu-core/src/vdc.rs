@@ -77,7 +77,7 @@ pub struct Vdc {
     pub status: u8,
     /// 20 × 16-bit internal registers (`0x00..=0x13`).
     pub regs: [u16; 20],
-    /// Low-byte write latch for register writes and `VWR`.
+    /// Low-byte write latch for `VWR` (`reg 0x02`).
     pub write_latch: u8,
     /// Prefetched VRAM word for `VRR` reads.
     pub read_buffer: u16,
@@ -259,9 +259,10 @@ impl Vdc {
             }
             1 => {}
             2 => {
-                self.write_latch = val;
                 let r = usize::from(self.ar);
-                if r < 20 && r != 0x02 {
+                if r == 0x02 {
+                    self.write_latch = val;
+                } else if r < 20 {
                     self.regs[r] = (self.regs[r] & 0xFF00) | u16::from(val);
                     if r == 0x08 {
                         // Writing BYR low byte updates the internal Y scroll counter.
@@ -782,5 +783,29 @@ impl Stateful for Vdc {
             self.latched_hds.state(io);
             self.irq_pending.state(io);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writing_other_vdc_registers_does_not_clobber_vwr_low_byte_latch() {
+        let mut vdc = Vdc::new();
+        // Set VWR low byte latch to 0x00 once.
+        vdc.write(0, 0x02);
+        vdc.write(2, 0x00);
+
+        // Update MAWR to 0x1234; its low byte (0x34) must not leak into VWR's low byte.
+        vdc.write(0, 0x00);
+        vdc.write(2, 0x34);
+        vdc.write(3, 0x12);
+
+        // Select VWR and write only the high byte (0xAB).
+        vdc.write(0, 0x02);
+        vdc.write(3, 0xAB);
+
+        assert_eq!(vdc.vram[0x1234], 0xAB00);
     }
 }

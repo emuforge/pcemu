@@ -12,7 +12,7 @@ outputs pass through a HuC6202 Video Priority Controller (VPC) before VCE color 
 |---|---|---|
 | `0` | Status register (`CR`, `OR`, `RR`, `DS`, `DV`, `VD`, `BSY`); reading clears bits `0..5` and lowers `IRQ1` | Address Register (`AR`, bits `4..0`, selects internal register `0x00`-`0x13`) |
 | `1` | `0x00` | Ignored |
-| `2` | Low byte of `read_buffer` (`VRR`) | Latches low byte (`write_latch`) and writes low byte of `regs[AR]` (except `AR = 0x02`); writing `BYR` (`0x08`) immediately updates `byr_counter` |
+| `2` | Low byte of `read_buffer` (`VRR`) | When `AR == 0x02`, updates `VWR`'s low-byte `write_latch`; otherwise writes low byte of `regs[AR]` (without clobbering `write_latch`). Writing `BYR` (`0x08`) immediately updates `byr_counter` |
 | `3` | High byte of `read_buffer`; when `AR == 0x02`, prefetches next word at `MARR` and adds `vram_increment()` | Writes high byte of `regs[AR]`; triggers side effects for `MAWR`/`MARR`/`VWR`/`BYR`/`LENR`/`DVSSR` |
 
 Every CPU access to the VDC or VCE accrues +1 CPU wait-state stall cycle (`Hardware::stall_cycles`).
