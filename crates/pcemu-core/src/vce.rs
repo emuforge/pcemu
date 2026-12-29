@@ -167,16 +167,21 @@ impl Vce {
         [(cr * 255.0).round() as u8, (cg * 255.0).round() as u8, (cb * 255.0).round() as u8, 255]
     }
 
+    /// Converts one 9-bit GRB333 value using the active RGB/Composite and grayscale settings.
+    #[inline(always)]
+    fn color_to_rgba(&self, raw: u16) -> [u8; 4] {
+        let gray = self.grayscale();
+        if self.composite_palette {
+            Self::grb333_to_composite_rgba(raw, gray)
+        } else {
+            Self::grb333_to_rgba(raw, gray)
+        }
+    }
+
     /// Rebuilds the 512-entry RGBA lookup table from `cram` and grayscale mode.
     pub fn rebuild_lut(&mut self) {
-        let gray = self.grayscale();
-        let composite = self.composite_palette;
-        for (raw, out) in self.cram.iter().zip(self.rgba_lut.iter_mut()) {
-            *out = if composite {
-                Self::grb333_to_composite_rgba(*raw, gray)
-            } else {
-                Self::grb333_to_rgba(*raw, gray)
-            };
+        for i in 0..512 {
+            self.rgba_lut[i] = self.color_to_rgba(self.cram[i]);
         }
     }
 
@@ -212,12 +217,12 @@ impl Vce {
             4 => {
                 let idx = usize::from(self.cta);
                 self.cram[idx] = (self.cram[idx] & 0x100) | u16::from(val);
-                self.rgba_lut[idx] = Self::grb333_to_rgba(self.cram[idx], self.grayscale());
+                self.rgba_lut[idx] = self.color_to_rgba(self.cram[idx]);
             }
             5 => {
                 let idx = usize::from(self.cta);
                 self.cram[idx] = (self.cram[idx] & 0x0FF) | (u16::from(val & 1) << 8);
-                self.rgba_lut[idx] = Self::grb333_to_rgba(self.cram[idx], self.grayscale());
+                self.rgba_lut[idx] = self.color_to_rgba(self.cram[idx]);
                 self.cta = (self.cta + 1) & 0x1FF;
             }
             _ => {}
@@ -238,5 +243,23 @@ impl Stateful for Vce {
             self.cta &= 0x1FF;
             self.rebuild_lut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_cram_writes_preserve_composite_palette_mode() {
+        let mut vce = Vce::new();
+        vce.set_composite_palette(true);
+        vce.write(2, 0x01);
+        vce.write(3, 0x00);
+        // Write saturated red-yellow GRB333 (G=4, R=7, B=1 -> 0x139).
+        vce.write(4, 0x39);
+        vce.write(5, 0x01);
+        assert_eq!(vce.rgba_lut[1], Vce::grb333_to_composite_rgba(0x139, false));
+        assert_ne!(vce.rgba_lut[1], Vce::grb333_to_rgba(0x139, false));
     }
 }

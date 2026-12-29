@@ -28,7 +28,7 @@ and the NEC Arcade Card Pro / Duo (`crates/pcemu-core/src/arcade.rs`). Optical d
 | `$1807` | `$FF` | Bit 7 (`$80`): unlocks (`1`) or locks (`0`) 2 KB BRAM in bank `$F7` |
 | `$1808` | Auto-handshake SCSI `DATA_IN` byte read (for `TIN`/`TIA` sector bursts) | ADPCM `addr_latch` low byte |
 | `$1809` | `$FF` | ADPCM `addr_latch` high byte |
-| `$180A` | Prefetched byte from 64 KB ADPCM RAM (advances `read_addr`, decrements `length`) | Writes byte to 64 KB ADPCM RAM (advances `write_addr`, increments `length`) |
+| `$180A` | Reads 64 KB ADPCM RAM with 2-byte dummy-read pipeline after `$180D` bit 3 sets `read_addr` (advances `read_addr`, decrements `length`) | Writes byte to 64 KB ADPCM RAM (advances `write_addr`, increments `length`) |
 | `$180B` | ADPCM `dma_ctrl` | Writes `dma_ctrl`; if armed during `DATA_IN`, runs SCSI-to-ADPCM DMA |
 | `$180C` | ADPCM status: bit 0 = `end_reached`, bit 3 = `playing` | Ignored |
 | `$180D` | ADPCM `control` | Bit 7 = soft reset (keeps RAM); bit 1 = load `write_addr`; bit 3 = load `read_addr`; bit 4 = load `length`; bit 5 = play; bit 6 = auto-stop at end |

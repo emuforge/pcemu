@@ -5,8 +5,8 @@ use forge_state::{StateIo, Stateful};
 
 use crate::adpcm::Adpcm;
 use crate::disc::{
-    Disc, DiscTrack, LEAD_IN, SECTOR, SECTORS_PER_SECOND, bcd_msf_to_lba, from_bcd, lba_to_bcd_msf,
-    sector_user_data, to_bcd,
+    Disc, DiscTrack, SECTOR, SECTORS_PER_SECOND, bcd_msf_to_lba, from_bcd, lba_to_bcd_msf,
+    sector_user_data, sectors_to_bcd_msf, to_bcd,
 };
 use crate::psg::SAMPLE_RATE;
 
@@ -439,7 +439,7 @@ impl CdRom {
                     Some(t) => (t.number, t.audio, lba.saturating_sub(t.start)),
                     None => (1, false, 0),
                 };
-                let (rm, rs, rf) = lba_to_bcd_msf(rel_lba.saturating_sub(LEAD_IN));
+                let (rm, rs, rf) = sectors_to_bcd_msf(rel_lba);
                 let (am, as_, af) = lba_to_bcd_msf(lba);
                 let audio_st = if self.cdda_mode == CddaMode::Stopped {
                     0x03 // stopped

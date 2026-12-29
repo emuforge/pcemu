@@ -31,7 +31,7 @@ Inside `PCE0` (v2, `pcemu-core`), fields and nested sections are written in fixe
 | 7 | `VPC0` (SuperGrafx only) | 1 | `pcemu-core` | HuC6202 VPC `control`, `window1`, `window2`, `st_vdc2` (present only when `sys_byte != 0`) |
 | 8 | `PSG0` | 1 | `pcemu-core` | `select`, `global_balance`, `lfo_freq`, `lfo_ctrl`, 6 channels (freq, control, balance, 32-byte wave, indices, noise/LFSR), resampler/mixer/DC-blocker state, `rev_a` |
 | 9 | `JOY0` | 1 | `pcemu-core` | Controller `latch`, Multitap `port`, `six_button`, `six_phase`, `multitap`, `region`, `cd_attached` |
-| 10 | `CDRM` | 1 | `pcemu-core` | `attached`, `super_cd`, 64 KiB `cd_ram`, 192 KiB `super_ram`, SCSI phase/latch/IRQs/command buffer/data_in cursor/read LBA, CD-DA position/mode/fader/peaks; nests `ADPC` (v1, `pcemu-core`: 64 KiB sample RAM, read/write pointers, length, MSM5205 decoder state, control/freq/DMA) |
+| 10 | `CDRM` | 1 | `pcemu-core` | `attached`, `super_cd`, 64 KiB `cd_ram`, 192 KiB `super_ram`, SCSI phase/latch/IRQs/command buffer/data_in cursor/read LBA, CD-DA position/mode/fader/peaks; nests `ADPC` (v2, still loads v1, `pcemu-core`: 64 KiB sample RAM, read/write pointers, length, 2-byte dummy-read counter, MSM5205 decoder state, control/freq/DMA) |
 | 11 | `ARCD` | 1 | `pcemu-core` | Arcade Card `enabled`, 2 MiB DRAM (when enabled), 4 address/increment ports, 32-bit shift/rotate registers |
 | 12 | `PSGD` | 1 | `pcemu-core` | Built-in System Card 3.0 PSG MML sequencer state (`PCE0` v2+; reset cleanly when loading v1 states) |
 

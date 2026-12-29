@@ -44,15 +44,20 @@ pub const fn from_bcd(bcd: u8) -> u8 {
     (bcd >> 4) * 10 + (bcd & 0x0F)
 }
 
-/// Converts a 0-based LBA (after 2-second lead-in) into BCD `(minute, second, frame)`.
+/// Converts a relative sector count (no 2-second lead-in) into BCD `(minute, second, frame)`.
 #[must_use]
-pub const fn lba_to_bcd_msf(lba: u32) -> (u8, u8, u8) {
-    let total = lba + LEAD_IN;
-    let f = (total % SECTORS_PER_SECOND) as u8;
-    let secs = total / SECTORS_PER_SECOND;
+pub const fn sectors_to_bcd_msf(sectors: u32) -> (u8, u8, u8) {
+    let f = (sectors % SECTORS_PER_SECOND) as u8;
+    let secs = sectors / SECTORS_PER_SECOND;
     let s = (secs % 60) as u8;
     let m = (secs / 60) as u8;
     (to_bcd(m), to_bcd(s), to_bcd(f))
+}
+
+/// Converts a 0-based LBA (after 2-second lead-in) into BCD `(minute, second, frame)`.
+#[must_use]
+pub const fn lba_to_bcd_msf(lba: u32) -> (u8, u8, u8) {
+    sectors_to_bcd_msf(lba + LEAD_IN)
 }
 
 /// Converts BCD `(minute, second, frame)` into a 0-based LBA (saturating at 0).

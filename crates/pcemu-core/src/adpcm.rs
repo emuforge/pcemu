@@ -56,6 +56,8 @@ pub struct Adpcm {
     pub half_full: bool,
     /// Prefetched RAM byte for CPU reads via `$180A`.
     pub read_buf: u8,
+    /// Remaining dummy reads required on `$180A` after setting `read_addr` (`$180D` bit 3).
+    pub read_dummy: u8,
     /// Whether the next nibble to decode is the low nibble of `nibble_byte`.
     pub low_nibble: bool,
     /// Current byte being decoded into two 4-bit ADPCM nibbles.
@@ -93,6 +95,7 @@ impl Adpcm {
             end_reached: false,
             half_full: true,
             read_buf: 0,
+            read_dummy: 0,
             low_nibble: false,
             nibble_byte: 0,
             signal: 2048,
@@ -117,6 +120,7 @@ impl Adpcm {
         self.end_reached = false;
         self.half_full = true;
         self.read_buf = 0;
+        self.read_dummy = 0;
         self.low_nibble = false;
         self.nibble_byte = 0;
         self.signal = 2048;
@@ -144,10 +148,15 @@ impl Adpcm {
         self.addr_latch = (self.addr_latch & 0x00FF) | (u16::from(val) << 8);
     }
 
-    /// Reads one byte from ADPCM RAM via `$180A` (prefetched 1-byte pipeline).
+    /// Reads one byte from ADPCM RAM via `$180A` (2-byte hardware dummy-read pipeline after
+    /// `$180D` bit 3 sets the read address).
     pub fn read_data(&mut self) -> u8 {
-        let out = self.read_buf;
-        self.read_buf = self.ram[usize::from(self.read_addr)];
+        if self.read_dummy > 0 {
+            self.read_dummy -= 1;
+            return self.read_buf;
+        }
+        let out = self.ram[usize::from(self.read_addr)];
+        self.read_buf = out;
         self.read_addr = self.read_addr.wrapping_add(1);
         if self.length > 0 {
             self.length -= 1;
@@ -191,6 +200,7 @@ impl Adpcm {
         }
         if (val & 0x08) != 0 {
             self.read_addr = self.addr_latch;
+            self.read_dummy = 2;
             self.low_nibble = false;
         }
         if (val & 0x10) != 0 {
@@ -280,7 +290,7 @@ impl Adpcm {
 
 impl Stateful for Adpcm {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"ADPC", 1, |io, _| {
+        io.section(*b"ADPC", 2, |io, ver| {
             if self.ram.len() != 0x1_0000 {
                 self.ram.resize(0x1_0000, 0);
             }
@@ -296,6 +306,11 @@ impl Stateful for Adpcm {
             self.end_reached.state(io);
             self.half_full.state(io);
             self.read_buf.state(io);
+            if ver >= 2 {
+                self.read_dummy.state(io);
+            } else if io.loading() {
+                self.read_dummy = 0;
+            }
             self.low_nibble.state(io);
             self.nibble_byte.state(io);
             self.signal.state(io);
@@ -305,5 +320,29 @@ impl Stateful for Adpcm {
             self.sample_phase = f64::from_bits(phase_bits);
             self.current_sample.state(io);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adpcm_read_after_setting_read_addr_requires_two_dummy_reads() {
+        let mut adpcm = Adpcm::new();
+        adpcm.ram[0x2000] = 0x11;
+        adpcm.ram[0x2001] = 0x22;
+        adpcm.ram[0x2002] = 0x33;
+
+        adpcm.write_addr_lo(0x00);
+        adpcm.write_addr_hi(0x20);
+        adpcm.write_control(0x08); // SET_READ_ADDR
+
+        // Two hardware dummy reads before the first real byte at $2000.
+        let _ = adpcm.read_data();
+        let _ = adpcm.read_data();
+        assert_eq!(adpcm.read_data(), 0x11);
+        assert_eq!(adpcm.read_data(), 0x22);
+        assert_eq!(adpcm.read_data(), 0x33);
     }
 }
