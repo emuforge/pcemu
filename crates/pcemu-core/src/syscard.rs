@@ -70,9 +70,9 @@ mod ram {
     pub const SCR_W_TILES: usize = 0x0245;
     pub const SCR_H_TILES: usize = 0x0246;
     pub const VDC_SR: usize = 0x0249;
+    pub const RND_SEED: usize = 0x0249;
     pub const CD_BASE0: usize = 0x0274;
     pub const CD_BASE1: usize = 0x0277;
-    pub const RND_SEED: usize = 0x0280;
     pub const SOFT_RST_VEC: usize = 0x0284;
     pub const CD_RAM_BANK: usize = 0x028B;
 }
@@ -216,9 +216,10 @@ pub fn build_rom() -> Vec<u8> {
     let no_color = a.branch(0xF0); // BEQ skip_color
     a.emit(&[0x20, 0x4C, 0xE1]); // JSR $E14C (internal color_cmd trap)
     a.patch(no_color);
-    // Poll joypads unless ($20F5 & $80) != 0:
-    a.emit(&[0xAD, 0xF5, 0x20]); // LDA $20F5
-    let joy_dis = a.branch(0x30); // BMI skip_joy
+    // Poll joypads unless ($20F5 & $20) != 0 (confirmed via forge-firmware on Atlas where
+    // $20F5=$30 enables user VSync and disables built-in EX_JOYSNS polling):
+    a.emit(&[0xAD, 0xF5, 0x20, 0x29, 0x20]); // LDA $20F5; AND #$20
+    let joy_dis = a.branch(0xD0); // BNE skip_joy
     a.emit(&[0x20, 0x63, 0xE0]); // JSR EX_JOYSNS ($E063)
     a.patch(joy_dis);
     // Call user VSync ($2208) if ($20F5 & $10) != 0 && $2209 < $E0:
@@ -820,6 +821,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 _ => CddaMode::PlayOnce,
             };
             cpu.a = 0;
+            cpu.p |= flag::C;
             set_nz(cpu, 0);
         }
         // 7: CD_SEARCH ($E015)
@@ -959,6 +961,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 }
             }
             cpu.a = 0;
+            cpu.p |= flag::C;
             set_nz(cpu, 0);
         }
         // 18: AD_READ ($E036)
@@ -1015,6 +1018,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = 0;
             cpu.x = (cx & 0xFF) as u8;
             cpu.y = (cx >> 8) as u8;
+            cpu.p &= !flag::C;
             set_nz(cpu, 0);
         }
         // 19: AD_WRITE ($E039)
@@ -1069,8 +1073,17 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             let ax = read16_zp(hw, zp::AL);
             let dh = hw.ram[usize::from(zp::DH & 0x1FFF)];
             let dl = hw.ram[usize::from(zp::DL & 0x1FFF)];
-            hw.cdrom.adpcm.read_addr = bx;
-            hw.cdrom.adpcm.length = if ax == 0 { 0x1_0000 } else { u32::from(ax) };
+            if (dl & 0x01) == 0 {
+                hw.cdrom.adpcm.read_addr = bx;
+                hw.cdrom.adpcm.read_dummy = 0;
+                hw.cdrom.adpcm.length = if ax == 0 { 0x1_0000 } else { u32::from(ax) };
+                hw.cdrom.adpcm.half_full = hw.cdrom.adpcm.length <= 0x8000;
+                hw.cdrom.adpcm.end_reached = false;
+                hw.cdrom.adpcm.low_nibble = false;
+                hw.cdrom.adpcm.signal = 2048;
+                hw.cdrom.adpcm.step_idx = 0;
+                hw.cdrom.adpcm.sample_phase = 0.0;
+            }
             hw.cdrom.adpcm.write_freq(dh);
             let ctrl = 0x20 | if (dl & 0x80) == 0 { 0x40 } else { 0x00 };
             hw.cdrom.adpcm.write_control(ctrl);
@@ -1407,14 +1420,16 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 35: EX_SCRSIZ ($E069)
         35 => {
-            let mwr = (hw.vdc.regs[0x09] & !0x0070) | ((u16::from(cpu.a) & 7) << 4);
+            let size_bits = (cpu.a & 7) << 4;
+            let mwr = (hw.vdc.regs[0x09] & !0x0070) | u16::from(size_bits);
             hw.vdc.write(0, 0x09);
             hw.vdc.write(2, (mwr & 0xFF) as u8);
             hw.vdc.write(3, (mwr >> 8) as u8);
             hw.ram[zp::VDC_REG] = 0x09;
             hw.ram[ram::VDC_MWR] = (mwr & 0xFF) as u8;
-            cpu.y = (mwr & 0xFF) as u8;
+            cpu.y = size_bits;
             cpu.a = (mwr & 0xFF) as u8;
+            cpu.p &= !flag::C;
             set_nz(cpu, cpu.a);
         }
         // 36: EX_DOTMOD ($E06C) — updates MWR bits 3..0 (VDC VRAM/CG access width) in $2242 & reg $09
@@ -1475,9 +1490,10 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 set_nz(cpu, mwr_lo);
             }
         }
-        // 38: EX_IMODE ($E072) — sets VDC VRAM auto-increment (0=+1, 1=+32, 2=+64, 3=+128)
+        // 38: EX_IMODE ($E072) — sets VDC VRAM auto-increment (0=+1, 1=+32, 2=+64, 3=+128),
+        // preserving non-IW bits in $20F4 (VDC_CRH).
         38 => {
-            let cr_hi = (cpu.a & 0x03) << 3;
+            let cr_hi = (hw.ram[zp::VDC_CRH] & !0x18) | ((cpu.a & 0x03) << 3);
             hw.ram[zp::VDC_CRH] = cr_hi;
             hw.vdc.write(0, 0x05);
             hw.vdc.write(3, cr_hi);
@@ -1485,13 +1501,15 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = cr_hi;
             set_nz(cpu, cr_hi);
         }
-        // 39: EX_VMOD ($E075) — sets vertical VRAM auto-increment from BAT width in $2242
+        // 39: EX_VMOD ($E075) — sets vertical VRAM auto-increment from BAT width in $2242,
+        // preserving non-IW bits in $20F4 (VDC_CRH).
         39 => {
-            let cr_hi = match (hw.ram[ram::VDC_MWR] >> 4) & 0x03 {
+            let iw = match (hw.ram[ram::VDC_MWR] >> 4) & 0x03 {
                 0 => 0x08, // 32 tiles wide -> +32
                 1 => 0x10, // 64 tiles wide -> +64
                 _ => 0x18, // 128 tiles wide -> +128
             };
+            let cr_hi = (hw.ram[zp::VDC_CRH] & !0x18) | iw;
             hw.ram[zp::VDC_CRH] = cr_hi;
             hw.vdc.write(0, 0x05);
             hw.vdc.write(3, cr_hi);
@@ -1499,14 +1517,16 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.a = cr_hi;
             set_nz(cpu, cr_hi);
         }
-        // 40: EX_HMOD ($E078) — sets horizontal (+1) VRAM auto-increment
+        // 40: EX_HMOD ($E078) — sets horizontal (+1) VRAM auto-increment, preserving non-IW bits
+        // in $20F4 (confirmed via forge-firmware on Doukyuusei where $20F4 bit 2 stays set).
         40 => {
-            hw.ram[zp::VDC_CRH] = 0x00;
+            let cr_hi = hw.ram[zp::VDC_CRH] & !0x18;
+            hw.ram[zp::VDC_CRH] = cr_hi;
             hw.vdc.write(0, 0x05);
-            hw.vdc.write(3, 0x00);
+            hw.vdc.write(3, cr_hi);
             hw.ram[zp::VDC_REG] = 0x05;
-            cpu.a = 0x00;
-            set_nz(cpu, 0);
+            cpu.a = cr_hi;
+            set_nz(cpu, cr_hi);
         }
         // 42: EX_RCRON ($E07E)
         42 => {
@@ -1613,12 +1633,10 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.x = 0x00;
             set_nz(cpu, 0);
         }
-        // 55: EX_SPRPUT ($E0A5) — writes 4-word sprite at $2217..=$221E into SATB[$2216]
-        // If A != 0, resets sprite index $2216 to 0 first.
+        // 55: EX_SPRPUT ($E0A5) — appends 4-word sprite at $2217..=$221E into SATB[$2216].
+        // Never resets $2216 (only EX_SATCLR resets it; confirmed via forge-firmware on
+        // Cosmic Fantasy and Nobunaga no Yabou). Returns A=$221E, C=1, V=0 when appended.
         55 => {
-            if cpu.a != 0 {
-                hw.ram[ram::SPR_IDX] = 0;
-            }
             let idx = hw.ram[ram::SPR_IDX];
             if idx < 64 {
                 let sat_base = u16::from_le_bytes([hw.ram[ram::SAT_ADR], hw.ram[ram::SAT_ADR + 1]]);
@@ -1628,16 +1646,20 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 hw.vdc.write(3, (dst >> 8) as u8);
                 hw.vdc.write(0, 0x02); // VWR
                 hw.ram[zp::VDC_REG] = 0x02;
+                let mut last_hi = 0u8;
                 for w in 0..4 {
                     let lo = hw.ram[ram::SPR_BUF + w * 2];
                     let hi = hw.ram[ram::SPR_BUF + w * 2 + 1];
                     hw.vdc.write(2, lo);
                     hw.vdc.write(3, hi);
+                    last_hi = hi;
                 }
-                hw.ram[ram::SPR_IDX] = idx + 1;
-                cpu.a = 0x11;
+                let next_idx = idx + 1;
+                hw.ram[ram::SPR_IDX] = next_idx;
+                cpu.a = last_hi;
                 cpu.p |= flag::C;
-                set_nz(cpu, 0x11);
+                cpu.p &= !flag::V;
+                set_nz(cpu, next_idx);
             } else {
                 cpu.a = 0x00;
                 cpu.p &= !flag::C;
@@ -1736,6 +1758,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 .copy_from_slice(&(q as u16).to_le_bytes());
             hw.ram[usize::from(zp::DL & 0x1FFF)..usize::from(zp::DL & 0x1FFF) + 2]
                 .copy_from_slice(&(r as u16).to_le_bytes());
+            cpu.a = 0;
+            cpu.x = 0;
+            set_nz(cpu, 0);
         }
         // 67: MA_DIV16U ($E0C9)
         67 => {
@@ -1746,6 +1771,9 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                 .copy_from_slice(&q.to_le_bytes());
             hw.ram[usize::from(zp::DL & 0x1FFF)..usize::from(zp::DL & 0x1FFF) + 2]
                 .copy_from_slice(&r.to_le_bytes());
+            cpu.a = 0;
+            cpu.x = 0;
+            set_nz(cpu, 0);
         }
         // 68: MA_SQRT ($E0CC)
         68 => {
@@ -2005,7 +2033,7 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             }
             hw.ram[ram::COLOR_CMD] = 0;
             cpu.a = 0;
-            cpu.p |= flag::C;
+            cpu.p &= !flag::C;
             set_nz(cpu, 0);
         }
         // Other helper entries return 0 cleanly.

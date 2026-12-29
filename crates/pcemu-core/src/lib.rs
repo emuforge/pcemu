@@ -318,7 +318,8 @@ mod tests {
             0x20, 0x7B, 0xE0,       // JSR EX_VSYNC
             // Direct EX_COLORCMD ($E0E4)
             0xA9, 0x02, 0x8D, 0x1F, 0x22,
-            0x20, 0xE4, 0xE0,       // JSR EX_COLORCMD -> A=0, C=1
+            0x38,                   // SEC (verify EX_COLORCMD clears Carry)
+            0x20, 0xE4, 0xE0,       // JSR EX_COLORCMD -> A=0, C=0
             0x08, 0x68,             // PHP; PLA (capture flags)
             0x85, 0x26,             // STA $26
             // Disable VD_IRQ and call EX_VSYNC again (must re-enable VD_IRQ and return)
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(console.ram()[0x22], 0x03);
         assert_eq!(console.ram()[0x23], 0x5A);
         assert_eq!(console.ram()[0x24], 0x42);
-        assert_ne!(console.ram()[0x26] & 0x01, 0); // Carry set by EX_COLORCMD
+        assert_eq!(console.ram()[0x26] & 0x01, 0); // Carry cleared by EX_COLORCMD
         assert_eq!(console.ram()[0x021F], 0x00); // cleared by EX_COLORCMD / VBlank
     }
 
@@ -790,5 +791,97 @@ mod tests {
             let expected_phase = (32_000.0 / f64::from(16 - freq)) / f64::from(SAMPLE_RATE);
             assert_eq!(adpcm.sample_phase.to_bits(), expected_phase.to_bits());
         }
+    }
+
+    #[test]
+    fn syscard_sprput_hmod_scrsiz_joy_mask_and_headless_adpcm_work() {
+        struct SimpleDisc {
+            ipl_code: Vec<u8>,
+        }
+        impl Disc for SimpleDisc {
+            fn tracks(&self) -> Vec<DiscTrack> {
+                vec![DiscTrack { number: 1, audio: false, pause: 0, start: 0, end: 8 }]
+            }
+            fn read(&mut self, sector: u32, bytes: &mut [u8; SECTOR]) -> bool {
+                bytes.fill(0);
+                let user = &mut bytes[16..2064];
+                match sector {
+                    1 => {
+                        user[0..13].copy_from_slice(&[
+                            0, 0, 2, 1, 0x00, 0x40, 0x00, 0x40, 0x80, 0x81, 0x82, 0x83, 0x84,
+                        ]);
+                        true
+                    }
+                    2 => {
+                        user[..self.ipl_code.len()].copy_from_slice(&self.ipl_code);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+
+        #[rustfmt::skip]
+        let ipl: Vec<u8> = vec![
+            // 1. Disable EX_JOYSNS in VBlank via $20F5 bit 5 ($20) and seed $2228 = $77.
+            0xA9, 0x20, 0x85, 0xF5,             // LDA #$20; STA $20F5
+            0xA9, 0x77, 0x8D, 0x28, 0x22,       // LDA #$77; STA $2228
+            0x20, 0x7B, 0xE0,                   // JSR EX_VSYNC (must NOT clobber $2228)
+            // 2. EX_HMOD preserves non-IW bit 2 ($04) in $20F4.
+            0xA9, 0x1C, 0x85, 0xF4,             // LDA #$1C; STA $20F4
+            0x20, 0x78, 0xE0,                   // JSR EX_HMOD -> A=$04, $20F4=$04
+            0x85, 0x30,                         // STA $30
+            // 3. EX_SCRSIZ with MWR low nibble $0A and A=$01 returns Y=$10, A=$1A, C=0.
+            0xA9, 0x0A, 0x20, 0x6C, 0xE0,       // LDA #$0A; JSR EX_DOTMOD
+            0x38,                               // SEC
+            0xA9, 0x01, 0x20, 0x69, 0xE0,       // LDA #$01; JSR EX_SCRSIZ
+            0x85, 0x31, 0x84, 0x32,             // STA $31 ($1A); STY $32 ($10)
+            // 4. EX_SATCLR then 2x EX_SPRPUT with A=$01 must append to slots 0 and 1 ($2216=2).
+            0x20, 0xA2, 0xE0,                   // JSR EX_SATCLR
+            0xA9, 0xAA, 0x8D, 0x17, 0x22,       // sprite 0 word0 lo
+            0xA9, 0x11, 0x8D, 0x1E, 0x22,       // sprite 0 word3 hi ($11)
+            0xA9, 0x01, 0x20, 0xA5, 0xE0,       // LDA #$01; JSR EX_SPRPUT -> slot 0, A=$11
+            0x85, 0x33,                         // STA $33
+            0xA9, 0xBB, 0x8D, 0x17, 0x22,       // sprite 1 word0 lo
+            0xA9, 0x22, 0x8D, 0x1E, 0x22,       // sprite 1 word3 hi ($22)
+            0xA9, 0x01, 0x20, 0xA5, 0xE0,       // LDA #$01; JSR EX_SPRPUT -> slot 1, A=$22
+            0x85, 0x34,                         // STA $34
+            0x80, 0xFE,                         // BRA -2
+        ];
+
+        let mut console =
+            Console::load_disc(Box::new(SimpleDisc { ipl_code: ipl }), Settings::default())
+                .unwrap();
+        console.set_headless(true);
+        for _ in 0..4 {
+            console.run_frame(Input::default());
+        }
+        assert_eq!(console.ram()[0x0228], 0x77); // $20F5 bit 5 skipped EX_JOYSNS
+        assert_eq!(console.ram()[0x30], 0x04);
+        assert_eq!(console.ram()[0xF4], 0x04);
+        assert_eq!(console.ram()[0x31], 0x1A);
+        assert_eq!(console.ram()[0x32], 0x10);
+        assert_eq!(console.ram()[0x33], 0x11);
+        assert_eq!(console.ram()[0x34], 0x22);
+        assert_eq!(console.ram()[0x0216], 2);
+        let vram = console.vram_bytes();
+        // SAT_ADR defaults to $1000 (byte offset $2000); slot 0 lo = $AA, slot 1 lo = $BB.
+        assert_eq!(vram[0x2000], 0xAA);
+        assert_eq!(vram[0x2008], 0xBB);
+
+        // Verify headless audio advancement matches non-headless ADPCM completion.
+        let mut cd_a = cdrom::CdRom::detached();
+        cd_a.attached = true;
+        cd_a.adpcm.length = 16;
+        cd_a.adpcm.write_freq(0x0E);
+        cd_a.adpcm.write_control(0x60); // play + auto-stop
+        let mut cd_b = cd_a.clone_with_disc(None);
+        let mut pcm = vec![0i16; 735 * 2];
+        cd_a.mix_audio(&mut pcm);
+        cd_b.advance_audio_headless(735);
+        assert_eq!(cd_a.adpcm.playing, cd_b.adpcm.playing);
+        assert_eq!(cd_a.adpcm.length, cd_b.adpcm.length);
+        assert_eq!(cd_a.adpcm.read_addr, cd_b.adpcm.read_addr);
+        assert!(!cd_b.adpcm.playing);
     }
 }
