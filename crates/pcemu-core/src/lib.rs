@@ -15,6 +15,7 @@ pub mod font;
 pub mod hucard;
 pub mod input;
 pub mod psg;
+pub mod psg_driver;
 pub mod syscard;
 pub mod vce;
 pub mod vdc;

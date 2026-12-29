@@ -7,9 +7,10 @@ results are published in the
 pages.
 
 **pcemu is early software.** Core PC Engine / TurboGrafx-16, SuperGrafx, CD-ROM2, Super CD-ROM2,
-Arcade Card, and built-in Super System Card 3.0 functionality are implemented from scratch in
-Rust, while System Card MML audio synthesis, paced multi-frame CD reads, and real-hardware timing
-measurements remain in progress.
+Arcade Card, and built-in Super System Card 3.0 functionality (including JIS X 0208 `EX_GETFNT`
+fonts and the built-in `PSG_BIOS`/`PSG_DRIVE` MML music/SFX sequencer) are implemented from
+scratch in Rust, while paced multi-frame CD reads and real-hardware timing measurements remain in
+progress.
 
 ## The console
 
@@ -47,9 +48,6 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
 
 ## Known gaps and guesses
 
-- **Built-in `PSG_BIOS` / `PSG_DRIVE` MML synthesizer:** The 120 Hz TIQ timer, bank/table pointers,
-  and status queries are implemented so titles run cleanly, but built-in MML music synthesis is
-  not implemented yet (titles using custom PSG drivers, CD-DA, or ADPCM play audio normally).
 - **CD-ROM2 timing and ADPCM streaming:** Built-in `CD_READ` currently completes immediately
   rather than pacing across multiple frames, which affects a small subset of loaders whose custom
   `IRQ1` handlers expect VBlank ticks during initial reads. Continuous >64 KB `AD_CPLAY` streaming

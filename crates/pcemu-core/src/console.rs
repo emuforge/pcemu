@@ -9,6 +9,7 @@ use crate::disc::Disc;
 use crate::hucard::{Bram, HuCard};
 use crate::input::{Input, Joypad, Region};
 use crate::psg::{MASTER_CLOCK_HZ, Psg, SAMPLE_RATE};
+use crate::psg_driver::PsgDriver;
 use crate::syscard;
 use crate::vce::{MASTER_PER_SCANLINE, Vce};
 use crate::vdc::{Vdc, VdcPixel};
@@ -86,6 +87,7 @@ pub(crate) struct Hardware {
     pub(crate) vdc2: Vdc,
     pub(crate) vpc: Vpc,
     pub(crate) psg: Psg,
+    pub(crate) psg_driver: PsgDriver,
     pub(crate) joypad: Joypad,
     pub(crate) cdrom: CdRom,
     pub(crate) arcade: ArcadeCard,
@@ -106,7 +108,7 @@ pub(crate) struct Hardware {
 }
 
 impl Hardware {
-    fn sync_psg(&mut self) {
+    pub(crate) fn sync_psg(&mut self) {
         let delta = self.frame_master.saturating_sub(self.psg_synced);
         if delta > 0 {
             self.psg.tick(delta, self.headless);
@@ -583,6 +585,7 @@ impl Console {
             vdc2: Vdc::new(),
             vpc: Vpc::new(),
             psg,
+            psg_driver: PsgDriver::new(),
             joypad,
             cdrom,
             arcade,
@@ -632,6 +635,7 @@ impl Console {
         self.hw.vdc2.reset();
         self.hw.vpc.reset();
         self.hw.psg.reset();
+        self.hw.psg_driver.reset();
         self.hw.joypad.reset();
         self.hw.cdrom.reset();
         self.hw.arcade.reset();
@@ -1080,6 +1084,7 @@ impl Console {
             vdc2: self.hw.vdc2.clone(),
             vpc: self.hw.vpc.clone(),
             psg: self.hw.psg.clone(),
+            psg_driver: self.hw.psg_driver.clone(),
             joypad: self.hw.joypad.clone(),
             cdrom: self.hw.cdrom.clone_with_disc(disc),
             arcade: self.hw.arcade.clone(),
@@ -1231,6 +1236,12 @@ impl Console {
         &mut self.cpu
     }
 
+    /// Read-only access to the HuC6280 PSG state (for developer diagnostics).
+    #[must_use]
+    pub const fn psg(&self) -> &Psg {
+        &self.hw.psg
+    }
+
     /// Read-only access to the 64 KB CD-ROM² RAM (`$80..=$87`).
     #[must_use]
     pub fn cd_ram(&self) -> &[u8] {
@@ -1335,7 +1346,7 @@ impl Console {
         let mut check_io = StateIo::load(bytes.to_vec());
         let mut sys_byte = u8::from(self.hw.system == System::SuperGrafx);
         let mut cd_flag = self.hw.cdrom.attached;
-        check_io.section(*b"PCE0", 1, |io, _| {
+        check_io.section(*b"PCE0", 2, |io, _| {
             sys_byte.state(io);
             cd_flag.state(io);
         });
@@ -1358,7 +1369,7 @@ impl Console {
 
 impl Stateful for Console {
     fn state(&mut self, io: &mut StateIo) {
-        io.section(*b"PCE0", 1, |io, _| {
+        io.section(*b"PCE0", 2, |io, ver| {
             let mut sys_byte = u8::from(self.hw.system == System::SuperGrafx);
             sys_byte.state(io);
             let mut cd_flag = self.hw.cdrom.attached;
@@ -1384,6 +1395,11 @@ impl Stateful for Console {
             self.hw.joypad.state(io);
             self.hw.cdrom.state(io);
             self.hw.arcade.state(io);
+            if ver >= 2 {
+                self.hw.psg_driver.state(io);
+            } else if io.loading() {
+                self.hw.psg_driver.reset();
+            }
         });
     }
 }

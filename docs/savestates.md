@@ -15,13 +15,13 @@ When written to disk by `forge-app`, raw core savestate bytes are wrapped by `fo
   (FNV-1a hash of the headerless HuCard payload or disc TOC/boot data), and an FNV-1a checksum of
   the payload.
 - **Core stream:** uncompressed little-endian `forge-state` sections wrapped in a single top-level
-  `PCE0` (version 1) section.
+  `PCE0` (version 2; still loads version 1) section.
 
-Inside `PCE0` (v1, `pcemu-core`), fields and nested sections are written in fixed order:
+Inside `PCE0` (v2, `pcemu-core`), fields and nested sections are written in fixed order:
 
 | Order | Tag | Current version | Owning crate | Contents |
 |---|---|---|---|---|
-| 0 | `PCE0` (outer) | 1 | `pcemu-core` | Hardware header (`sys_byte`: PC Engine vs SuperGrafx, `cd_flag`: CD-ROM2 attached), `cycle_debt`, `frame_master`, `psg_synced`, `stall_cycles`, plus all nested sections below and the 32 KiB work RAM slice (`ram`) between `H628` and `CARD` |
+| 0 | `PCE0` (outer) | 2 | `pcemu-core` | Hardware header (`sys_byte`: PC Engine vs SuperGrafx, `cd_flag`: CD-ROM2 attached), `cycle_debt`, `frame_master`, `psg_synced`, `stall_cycles`, plus all nested sections below and the 32 KiB work RAM slice (`ram`) between `H628` and `CARD` |
 | 1 | `H628` | 1 | `pce-huc6280` | HuC6280 registers (`A`, `X`, `Y`, `S`, `P`, `PC`), `MPR0`-`MPR7`, `mpr_latch`, `high_speed`, `irq_disable`, `tiq_pending`, `io_buffer`, `nmi_pending`, `prev_irq_inhibit`; nests `TIMR` (v1, `pce-huc6280`: `reload`, `counter`, `enabled`, `prescaler`) |
 | 2 | `CARD` | 1 | `pcemu-core` | HuCard mapper state (`sf2_bank`, optional 32 KiB `card_ram` for Populous); rebuilds `bank_bases` on load |
 | 3 | `BRAM` | 1 | `pcemu-core` | 2 KiB battery-backed BRAM bytes (`data`) and `unlocked` flag |
@@ -33,6 +33,7 @@ Inside `PCE0` (v1, `pcemu-core`), fields and nested sections are written in fixe
 | 9 | `JOY0` | 1 | `pcemu-core` | Controller `latch`, Multitap `port`, `six_button`, `six_phase`, `multitap`, `region`, `cd_attached` |
 | 10 | `CDRM` | 1 | `pcemu-core` | `attached`, `super_cd`, 64 KiB `cd_ram`, 192 KiB `super_ram`, SCSI phase/latch/IRQs/command buffer/data_in cursor/read LBA, CD-DA position/mode/fader/peaks; nests `ADPC` (v1, `pcemu-core`: 64 KiB sample RAM, read/write pointers, length, MSM5205 decoder state, control/freq/DMA) |
 | 11 | `ARCD` | 1 | `pcemu-core` | Arcade Card `enabled`, 2 MiB DRAM (when enabled), 4 address/increment ports, 32-bit shift/rotate registers |
+| 12 | `PSGD` | 1 | `pcemu-core` | Built-in System Card 3.0 PSG MML sequencer state (`PCE0` v2+; reset cleanly when loading v1 states) |
 
 Not stored in a savestate: HuCard ROM bytes, optical disc sector data, derived lookup tables
 (`HuCard::bank_bases`, `Vce::rgba_lut`), output RGBA/staging framebuffers, the current frame's PCM

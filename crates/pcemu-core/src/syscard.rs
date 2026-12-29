@@ -11,6 +11,7 @@ use crate::cdrom::{CdRom, CddaMode};
 use crate::console::Hardware;
 use crate::disc::{SECTOR, from_bcd, lba_to_bcd_msf, sector_user_data, to_bcd};
 use crate::font;
+use crate::psg_driver;
 use crate::vdc::{cr, dcr};
 
 /// Total number of `$E000` System Card 3.0 jump-table entries (`$E000`..=`$E0E6`, including
@@ -236,7 +237,8 @@ pub fn build_rom() -> Vec<u8> {
     debug_assert!(a.code.len() <= 0x100);
     rom[0x0400..0x0400 + a.code.len()].copy_from_slice(&a.code);
 
-    // 5. $E2A0: TIQ handler -> if ($20F5 & $04) != 0 && $2205 < $E0 { JMP ($2204) } else { ack; RTI }
+    // 5. $E500: TIQ handler -> if ($20F5 & $04) != 0 && $2205 < $E0 { JMP ($2204) }
+    //    else { ack $1403; if PSG driver active in TIQ mode ($20E7 == 0), JSR PSG_DRIVE; RTI }
     let mut a = Asm::new();
     a.emit(&[0x48, 0xAD, 0xF5, 0x20, 0x29, 0x04]);
     let b1 = a.branch(0xF0);
@@ -245,8 +247,14 @@ pub fn build_rom() -> Vec<u8> {
     a.emit(&[0x68, 0x6C, 0x04, 0x22]);
     a.patch(b1);
     a.patch(b2);
-    a.emit(&[0x8D, 0x03, 0x14, 0x68, 0x40]); // STA $1403; PLA; RTI
-    rom[0x02A0..0x02A0 + a.code.len()].copy_from_slice(&a.code);
+    a.emit(&[0x8D, 0x03, 0x14]); // STA $1403 (ack TIQ)
+    a.emit(&[0xAD, 0xE7, 0x20]); // LDA $20E7 (bit 7 = stopped, bit 0 = vsync mode)
+    let skip_drv = a.branch(0xD0); // BNE done (only drive on TIQ when $20E7 == 0)
+    a.emit(&[0xDA, 0x5A, 0x20, 0xE1, 0xE0, 0x7A, 0xFA]); // PHX; PHY; JSR PSG_DRIVE; PLY; PLX
+    a.patch(skip_drv);
+    a.emit(&[0x68, 0x40]); // PLA; RTI
+    debug_assert!(a.code.len() <= 0x100);
+    rom[0x0500..0x0500 + a.code.len()].copy_from_slice(&a.code);
 
     // 6. $E2C0: NMI handler -> if ($20F5 & $08) != 0 && $2207 < $E0 { JMP ($2206) } else { RTI }
     let mut a = Asm::new();
@@ -270,7 +278,7 @@ pub fn build_rom() -> Vec<u8> {
     rom[0x1FF5] = 0x80; // CD-ROM² RAM first physical bank ($80..=$87)
     rom[0x1FF6..0x1FF8].copy_from_slice(&0xE210u16.to_le_bytes()); // IRQ2
     rom[0x1FF8..0x1FFA].copy_from_slice(&0xE400u16.to_le_bytes()); // IRQ1
-    rom[0x1FFA..0x1FFC].copy_from_slice(&0xE2A0u16.to_le_bytes()); // TIQ
+    rom[0x1FFA..0x1FFC].copy_from_slice(&0xE500u16.to_le_bytes()); // TIQ
     rom[0x1FFC..0x1FFE].copy_from_slice(&0xE2C0u16.to_le_bytes()); // NMI
     rom[0x1FFE..0x2000].copy_from_slice(&RESET_STUB.to_le_bytes()); // RESET
 
@@ -306,11 +314,12 @@ pub(crate) fn boot_disc(cpu: &mut Huc6280, hw: &mut Hardware) {
     cpu.p = flag::I;
     cpu.mpr = [0xFF, 0xF8, 0x80, 0x81, 0x82, 0x83, 0x84, 0x00];
     cpu.irq_disable = 0;
+    hw.psg_driver.reset();
 
     // Initialize System Card interrupt vectors ($2200..$220C) to built-in defaults.
     hw.ram[ram::IRQ2_VEC..ram::IRQ2_VEC + 2].copy_from_slice(&0xE210u16.to_le_bytes());
     hw.ram[ram::IRQ1_VEC..ram::IRQ1_VEC + 2].copy_from_slice(&0xE400u16.to_le_bytes());
-    hw.ram[ram::TIQ_VEC..ram::TIQ_VEC + 2].copy_from_slice(&0xE2A0u16.to_le_bytes());
+    hw.ram[ram::TIQ_VEC..ram::TIQ_VEC + 2].copy_from_slice(&0xE500u16.to_le_bytes());
     hw.ram[ram::NMI_VEC..ram::NMI_VEC + 2].copy_from_slice(&0xE2C0u16.to_le_bytes());
     hw.ram[ram::VSYNC_VEC..ram::VSYNC_VEC + 2].copy_from_slice(&0xE2F6u16.to_le_bytes());
     hw.ram[ram::HSYNC_VEC..ram::HSYNC_VEC + 2].copy_from_slice(&0xE2F6u16.to_le_bytes());
@@ -1732,12 +1741,16 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         }
         // 72: PSG_BIOS ($E0D8) — System Card 3.0 PSG sound driver control
         72 => {
+            hw.sync_psg();
             let func = hw.ram[usize::from(zp::DH & 0x1FFF)];
             let al = hw.ram[usize::from(zp::AL & 0x1FFF)];
             let ah = hw.ram[usize::from(zp::AH & 0x1FFF)];
+            let ax = u16::from_le_bytes([al, ah]);
             match func {
                 0 => {
-                    // PSG_ON: _al = 0 -> TIQ timer (120 Hz), _al = 1 -> VSync/IRQ1 driven (no TIQ).
+                    // PSG_ON: _al = 0 -> TIQ timer (~120 Hz), _al = 1 -> VSync/IRQ1 driven (no TIQ).
+                    hw.psg_driver.enabled = true;
+                    hw.psg_driver.vsync_mode = (al & 0x01) != 0;
                     hw.ram[0x00E7] = 0x80 | (al & 0x01);
                     if al == 0 {
                         cpu.timer.reload = 0x3A;
@@ -1751,20 +1764,30 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                     set_nz(cpu, 1);
                 }
                 1 => {
-                    // PSG_OFF: stop timer.
+                    // PSG_OFF: stop timer and mute all PSG channels.
                     cpu.timer.enabled = false;
-                    hw.ram[0x00E7] &= !0x01;
+                    hw.psg_driver.enabled = false;
+                    psg_driver::stop_tracks(hw, true, true, 0x3F);
+                    hw.ram[0x00E7] |= 0x80;
                     cpu.a = 0;
                     set_nz(cpu, 0);
                 }
                 2 => {
-                    // PSG_INIT: clear PSG driver workspace ($22D4..=$22EA), set Carry.
+                    // PSG_INIT: clear PSG driver workspace ($22D4..=$22EA), mute channels, set Carry.
+                    psg_driver::stop_tracks(hw, true, true, 0x3F);
+                    hw.psg.write(1, 0xFF); // Global stereo balance full
+                    hw.psg_driver.main_paused = false;
+                    hw.psg_driver.fade_atten = 0;
+                    hw.psg_driver.fade_speed = 0;
+                    hw.psg_driver.fade_cnt = 0;
                     hw.ram[0x02D4..=0x02EA].fill(0);
                     cpu.p |= flag::C;
                     set_nz(cpu, cpu.a);
                 }
                 3 => {
                     // PSG_BANK: record data banks in $22EB/$22EC, return A = _ah.
+                    hw.psg_driver.bank1 = al;
+                    hw.psg_driver.bank2 = ah;
                     hw.ram[0x02EB] = al;
                     hw.ram[0x02EC] = ah;
                     cpu.a = ah;
@@ -1775,20 +1798,98 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
                     // PSG_ENV ($06) -> $22D5/$22D6, PSG_FM ($07) -> $22D7/$22D8,
                     // PSG_PE ($08) -> $22D9/$22DA, PSG_PC ($09) -> $22DB/$22DC.
                     let off = match func {
-                        4 => 0x02D0,
-                        5 => 0x02D2,
-                        6 => 0x02D5,
-                        7 => 0x02D7,
-                        8 => 0x02D9,
-                        _ => 0x02DB,
+                        4 => {
+                            hw.psg_driver.track_tbl = ax;
+                            0x02D0
+                        }
+                        5 => {
+                            hw.psg_driver.wave_tbl = ax;
+                            0x02D2
+                        }
+                        6 => {
+                            hw.psg_driver.env_tbl = ax;
+                            0x02D5
+                        }
+                        7 => {
+                            hw.psg_driver.fm_tbl = ax;
+                            0x02D7
+                        }
+                        8 => {
+                            hw.psg_driver.pe_tbl = ax;
+                            0x02D9
+                        }
+                        _ => {
+                            hw.psg_driver.pc_tbl = ax;
+                            0x02DB
+                        }
                     };
                     hw.ram[off] = al;
                     hw.ram[off + 1] = ah;
                     cpu.a = ah;
                     set_nz(cpu, ah);
                 }
-                0x0C | 0x0D => {
-                    // PSG_MSTAT ($0C) / PSG_SSTAT ($0D): return 0 (no active PSG playback).
+                0x0A | 0x0B => {
+                    // PSG_SET ($0A) / PSG_PLAY ($0B): start BGM or SFX track `_al`.
+                    let started = psg_driver::play_song(cpu, hw, al);
+                    if started != 0 {
+                        hw.ram[0x00E7] &= !0x80;
+                        hw.ram[0x02E1] = al;
+                    }
+                    cpu.a = started;
+                    set_nz(cpu, started);
+                }
+                0x0C => {
+                    // PSG_MSTAT: return bitmask of active main BGM channels.
+                    let st = hw.psg_driver.main_status();
+                    cpu.a = st;
+                    set_nz(cpu, st);
+                }
+                0x0D => {
+                    // PSG_SSTAT: return bitmask of active sub / SFX channels.
+                    let st = hw.psg_driver.sub_status();
+                    cpu.a = st;
+                    set_nz(cpu, st);
+                }
+                0x0E => {
+                    // PSG_MSTOP: stop main BGM channels.
+                    psg_driver::stop_tracks(hw, true, false, al);
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x0F => {
+                    // PSG_SSTOP: stop sub / SFX channels.
+                    psg_driver::stop_tracks(hw, false, true, al);
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x10 => {
+                    // PSG_ASTOP: stop all main and sub channels.
+                    psg_driver::stop_tracks(hw, true, true, al);
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x11 => {
+                    // PSG_MVOFF: pause/mute main BGM channels.
+                    hw.psg_driver.main_paused = true;
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x12 => {
+                    // PSG_CONT: resume paused main BGM channels.
+                    hw.psg_driver.main_paused = false;
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x13 => {
+                    // PSG_FDOUT: fade out main BGM at speed `_al`.
+                    hw.psg_driver.fade_speed = al.max(1);
+                    hw.psg_driver.fade_cnt = 0;
+                    cpu.a = 0;
+                    set_nz(cpu, 0);
+                }
+                0x14 => {
+                    // PSG_DCNT: set delay counter.
+                    hw.psg_driver.delay_cnt = al;
                     cpu.a = 0;
                     set_nz(cpu, 0);
                 }
@@ -1807,12 +1908,15 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.p &= !flag::C;
             set_nz(cpu, 0x68);
         }
-        // 75: PSG_DRIVE ($E0E1)
+        // 75: PSG_DRIVE ($E0E1) — step built-in System Card 3.0 PSG sequencer by one tick.
         75 => {
+            hw.sync_psg();
+            psg_driver::drive(cpu, hw);
             cpu.a = 0x00;
             cpu.x = 0xFF;
             cpu.y = 0x00;
-            cpu.p |= flag::V | flag::C;
+            cpu.p |= flag::C;
+            cpu.p &= !flag::V;
             set_nz(cpu, 0);
         }
         // 76: EX_COLORCMD ($E0E4, also invoked by VBlank IRQ1): System Card VCE color palette
