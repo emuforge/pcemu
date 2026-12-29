@@ -95,6 +95,6 @@ The Arcade Card provides **2 MiB** of DRAM accessed through four independent reg
 
 - **Sources:** Public PC Engine CD-ROM2 / Arcade Card hardware documentation, OKI Semiconductor
   *MSM5205 ADPCM Speech Synthesis LSI* data sheet, and SCSI-1 command specifications (facts only).
-- **Known gaps:** Seek/transfer latencies are currently immediate (even at `Console (1x)` speed
-  for SCSI/System Card reads); the `$180F` audio fader register is stored without progressive
-  attenuation ramp mixing; continuous >64 KB ADPCM streaming via `AD_CPLAY` is not implemented yet.
+- **Known gaps:** Raw SCSI `READ(6)` and `CD_SEEK` complete without exact rotational/seek latency
+  curves (built-in System Card `CD_READ` paces across VBlank frames scaled by `speed_multiplier`);
+  the `$180F` audio fader register is stored without progressive attenuation ramp mixing.

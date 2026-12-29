@@ -8,8 +8,9 @@ pages.
 
 **pcemu is early software.** Core PC Engine / TurboGrafx-16, SuperGrafx, CD-ROM2, Super CD-ROM2,
 Arcade Card, and built-in Super System Card 3.0 functionality (including JIS X 0208 `EX_GETFNT`
-fonts and the built-in `PSG_BIOS`/`PSG_DRIVE` MML music/SFX sequencer) are implemented from
-scratch in Rust, while paced multi-frame CD reads and real-hardware timing measurements remain in
+fonts, `PSG_BIOS`/`PSG_DRIVE` MML music/SFX sequencer, `GRP_BIOS` 2D bitmap/font graphics,
+continuous >64 KB `AD_CPLAY` streaming, and VBlank-paced `CD_READ` timing) are implemented from
+scratch in Rust, while real-hardware timing measurements and dot-level VDC granularity remain in
 progress.
 
 ## The console
@@ -22,7 +23,7 @@ progress.
 | HuCards and BRAM (`crates/pcemu-core/src/hucard.rs`) | `.pce` / `.sgx` / `.zip`, automatic 512-byte copier header stripping, US bit-swap detection, 384 KB and 768 KB dual-chip mirroring, Populous 32 KB RAM, 2.5 MB Street Fighter II' bank mapper, and 2 KB `"HUBM"` BRAM (`$F7`). |
 | Controllers (`crates/pcemu-core/src/input.rs`) | 2-button pad, 6-button Avenue Pad 6, 5-player Multitap, and region/CD strapping on `$1000`. PC Engine Mouse protocol is not implemented yet. |
 | CD-ROM2, Super CD-ROM2, ADPCM, Arcade Card (`cdrom.rs`, `adpcm.rs`, `arcade.rs`) | SCSI-1 controller over `forge-disc` (`.cue`/`.bin`, `.chd`, `.zip`), 64 KB CD RAM, 192 KB Super CD RAM, CD-DA audio playback and peak meters, OKI MSM5205 ADPCM with 64 KB RAM and SCSI DMA, and 2 MB Arcade Card with 4 auto-incrementing ports and 32-bit shifter. |
-| Built-in Super System Card 3.0 replacement (`syscard.rs`, `font.rs`) | Boots CD-ROM2, Super CD-ROM2, and Arcade Card discs with no external BIOS: 77-entry `$E000`-`$E0E6` jump table, native interrupt dispatchers, Sector 1 IPL splash loader, `"HUBM"` BRAM filesystem, and original 16x16 / 12x12 `EX_GETFNT` font renderer ([System Card replacement](hw/system-card.md)). |
+| Built-in Super System Card 3.0 replacement (`syscard.rs`, `font.rs`, `psg_driver.rs`, `grp_bios.rs`) | Boots CD-ROM2, Super CD-ROM2, and Arcade Card discs with no external BIOS: 77-entry `$E000`-`$E0E6` jump table, native interrupt dispatchers, Sector 1 IPL splash loader, `"HUBM"` BRAM filesystem, 16x16 / 12x12 JIS X 0208 `EX_GETFNT` font renderer, `PSG_BIOS`/`PSG_DRIVE` MML sequencer, `GRP_BIOS` 2D bitmap/font subsystem, continuous >64 KB `AD_CPLAY` streaming, and VBlank-paced `CD_READ` ([System Card replacement](hw/system-card.md)). |
 | Savestates | Full-machine nested `forge-state` sections (`PCE0`) across PC Engine, SuperGrafx, CD-ROM2, and Arcade Card ([Savestates](savestates.md)). |
 
 ## The app
@@ -48,10 +49,9 @@ Against [the ten commandments](https://github.com/emuforge/harness/blob/main/gui
 
 ## Known gaps and guesses
 
-- **CD-ROM2 timing and ADPCM streaming:** Built-in `CD_READ` currently completes immediately
-  rather than pacing across multiple frames, which affects a small subset of loaders whose custom
-  `IRQ1` handlers expect VBlank ticks during initial reads. Continuous >64 KB `AD_CPLAY` streaming
-  is not implemented yet.
+- **CD-ROM2 seek/transfer model:** Built-in `CD_READ` paces across VBlank frames scaled by
+  `speed_multiplier` (or yields 1 VBlank in Fast mode), while raw SCSI `READ(6)` and `CD_SEEK`
+  still complete without exact rotational/seek latency curves.
 - **Scanline-level VDC granularity:** Video rendering and CPU budgets step scanline-by-scanline
   (1,365 master cycles) rather than dot-by-dot; mid-scanline horizontal scroll or palette splits
   within a single scanline, exact VDC/CPU bus slot contention, and VRAM-to-VRAM DMA cycle duration

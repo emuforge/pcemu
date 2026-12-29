@@ -15,13 +15,13 @@ When written to disk by `forge-app`, raw core savestate bytes are wrapped by `fo
   (FNV-1a hash of the headerless HuCard payload or disc TOC/boot data), and an FNV-1a checksum of
   the payload.
 - **Core stream:** uncompressed little-endian `forge-state` sections wrapped in a single top-level
-  `PCE0` (version 2; still loads version 1) section.
+  `PCE0` (version 3; still loads versions 1 and 2) section.
 
-Inside `PCE0` (v2, `pcemu-core`), fields and nested sections are written in fixed order:
+Inside `PCE0` (v3, `pcemu-core`), fields and nested sections are written in fixed order:
 
 | Order | Tag | Current version | Owning crate | Contents |
 |---|---|---|---|---|
-| 0 | `PCE0` (outer) | 2 | `pcemu-core` | Hardware header (`sys_byte`: PC Engine vs SuperGrafx, `cd_flag`: CD-ROM2 attached), `cycle_debt`, `frame_master`, `psg_synced`, `stall_cycles`, plus all nested sections below and the 32 KiB work RAM slice (`ram`) between `H628` and `CARD` |
+| 0 | `PCE0` (outer) | 3 | `pcemu-core` | Hardware header (`sys_byte`: PC Engine vs SuperGrafx, `cd_flag`: CD-ROM2 attached), `cycle_debt`, `frame_master`, `psg_synced`, `stall_cycles`, plus all nested sections below and the 32 KiB work RAM slice (`ram`) between `H628` and `CARD` |
 | 1 | `H628` | 1 | `pce-huc6280` | HuC6280 registers (`A`, `X`, `Y`, `S`, `P`, `PC`), `MPR0`-`MPR7`, `mpr_latch`, `high_speed`, `irq_disable`, `tiq_pending`, `io_buffer`, `nmi_pending`, `prev_irq_inhibit`; nests `TIMR` (v1, `pce-huc6280`: `reload`, `counter`, `enabled`, `prescaler`) |
 | 2 | `CARD` | 1 | `pcemu-core` | HuCard mapper state (`sf2_bank`, optional 32 KiB `card_ram` for Populous); rebuilds `bank_bases` on load |
 | 3 | `BRAM` | 1 | `pcemu-core` | 2 KiB battery-backed BRAM bytes (`data`) and `unlocked` flag |
@@ -31,9 +31,10 @@ Inside `PCE0` (v2, `pcemu-core`), fields and nested sections are written in fixe
 | 7 | `VPC0` (SuperGrafx only) | 1 | `pcemu-core` | HuC6202 VPC `control`, `window1`, `window2`, `st_vdc2` (present only when `sys_byte != 0`) |
 | 8 | `PSG0` | 1 | `pcemu-core` | `select`, `global_balance`, `lfo_freq`, `lfo_ctrl`, 6 channels (freq, control, balance, 32-byte wave, indices, noise/LFSR), resampler/mixer/DC-blocker state, `rev_a` |
 | 9 | `JOY0` | 1 | `pcemu-core` | Controller `latch`, Multitap `port`, `six_button`, `six_phase`, `multitap`, `region`, `cd_attached` |
-| 10 | `CDRM` | 1 | `pcemu-core` | `attached`, `super_cd`, 64 KiB `cd_ram`, 192 KiB `super_ram`, SCSI phase/latch/IRQs/command buffer/data_in cursor/read LBA, CD-DA position/mode/fader/peaks; nests `ADPC` (v2, still loads v1, `pcemu-core`: 64 KiB sample RAM, read/write pointers, length, 2-byte dummy-read counter, MSM5205 decoder state, control/freq/DMA) |
+| 10 | `CDRM` | 2 | `pcemu-core` | `attached`, `super_cd`, 64 KiB `cd_ram`, 192 KiB `super_ram`, SCSI phase/latch/IRQs/command buffer/data_in cursor/read LBA, CD-DA position/mode/fader/peaks; nests `ADPC` (v2, still loads v1, `pcemu-core`: 64 KiB sample RAM, read/write pointers, length, 2-byte dummy-read counter, MSM5205 decoder state, control/freq/DMA); `CDRM` v2 adds continuous `AD_CPLAY` stream cursor/remaining/active state and paced `CD_READ` wait counter/saved registers (still loads v1) |
 | 11 | `ARCD` | 1 | `pcemu-core` | Arcade Card `enabled`, 2 MiB DRAM (when enabled), 4 address/increment ports, 32-bit shift/rotate registers |
 | 12 | `PSGD` | 1 | `pcemu-core` | Built-in System Card 3.0 PSG MML sequencer state (`PCE0` v2+; reset cleanly when loading v1 states) |
+| 13 | `GRPB` | 1 | `pcemu-core` | Built-in System Card 3.0 `GRP_BIOS` (`$E0DB`) virtual bitmap base, clip rectangle, draw mode, and font mode (`PCE0` v3+; reset cleanly when loading v1/v2 states) |
 
 Not stored in a savestate: HuCard ROM bytes, optical disc sector data, derived lookup tables
 (`HuCard::bank_bases`, `Vce::rgba_lut`), output RGBA/staging framebuffers, the current frame's PCM
@@ -60,8 +61,9 @@ output buffer, and runtime-only extra settings (`overclock_percent`, `no_sprite_
 
 ## Versioning and compatibility rules
 
-- Every section carries a `u16` version (currently `1` across all sections). Appending new fields
-  must bump that section's version while retaining read support for older versions.
+- Every section carries a `u16` version. Appending new fields bumps that section's version while
+  retaining read support for older versions (currently `PCE0` v3, `CDRM` v2, `ADPC` v2, and v1
+  for all other sections).
 - Determinism and savestate round-trip tests in `crates/pcemu-core` and `pcemu-dev reload` /
   `pcemu-lab steady` verify that saving mid-run, diverging, reloading, and continuing produces
   bit-identical RAM, video, audio, and subsequent savestates.
