@@ -930,11 +930,11 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             cpu.x = (peak & 0xFF) as u8;
             set_nz(cpu, cpu.a);
         }
-        // 15: CD_FADE ($E02D)
+        // 15: CD_FADE ($E02D) — writes A directly to CD fader ($180F), preserving A and setting NZ
+        // from A (confirmed via forge-firmware on Record of Lodoss War II and Develo Starter Kit).
         15 => {
             hw.cdrom.fader = cpu.a;
-            cpu.a = 0;
-            set_nz(cpu, 0);
+            set_nz(cpu, cpu.a);
         }
         // 16: AD_RESET ($E030)
         16 => {
@@ -1118,13 +1118,14 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         // 22: AD_STOP ($E042)
         22 => {
             hw.cdrom.adpcm.playing = false;
+            hw.cdrom.adpcm.control &= !0x60;
             cpu.a = 0;
             set_nz(cpu, 0);
         }
-        // 23: AD_STAT ($E045)
+        // 23: AD_STAT ($E045) — returns A=$20 if playing else $00, X=$04 if end reached else $00.
         23 => {
             let playing = hw.cdrom.adpcm.playing;
-            cpu.a = if playing { 0x01 } else { 0x00 };
+            cpu.a = if playing { 0x20 } else { 0x00 };
             cpu.x = if hw.cdrom.adpcm.end_reached { 0x04 } else { 0x00 };
             set_nz(cpu, cpu.a);
         }
@@ -1447,42 +1448,57 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
         // 37: EX_SCRMOD ($E06F) — A=dot clock (0..2), X=width in 8px tiles, Y=height in 8px tiles
         37 => {
             let dot = cpu.a & 0x03;
-            let ctrl = (hw.vce.control & !0x03) | dot;
-            hw.vce.write(0, ctrl);
-            let (hsr, hde, dot_mwr): (u16, u8, u8) = match dot {
-                0 => (0x0202, 0x04, 0x00), // 5.37 MHz
-                1 => (0x0302, 0x04, 0x0A), // 7.16 MHz
-                _ => (0x0502, 0x04, 0x0A), // 10.74 MHz
+            let max_x = match dot {
+                0 => 0x20, // 5.37 MHz: max 32 tiles (256px)
+                1 => 0x2C, // 7.16 MHz: max 44 tiles (352px)
+                _ => 0x40, // 10.74 MHz: max 64 tiles (512px)
             };
-            let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | dot_mwr;
-            hw.ram[ram::VDC_MWR] = mwr_lo;
-            hw.ram[ram::DOT_CLOCK] = dot;
-            hw.vdc.regs[0x09] = u16::from(mwr_lo);
-            hw.vdc.regs[0x0A] = hsr;
-            hw.ram[zp::VDC_REG] = 0x09;
-            if cpu.x == 0 || cpu.x > 0x40 || cpu.y > 0x1E {
-                // Out-of-range widths (>64 tiles, e.g. X=$FF in Brandish) or heights (>30 tiles,
-                // e.g. Renny Blaster and Shin Megami Tensei) return A=1, C=1 without overwriting
-                // the invalid dimension shadow in $2245/$2246.
-                if cpu.x > 0 && cpu.x <= 0x40 {
-                    let hdw = cpu.x - 1;
-                    hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
-                    hw.ram[ram::SCR_W_TILES] = cpu.x;
-                    cpu.x = hdw;
-                }
+            if cpu.x == 0 || cpu.x > max_x || cpu.y == 0 || cpu.y > 0x1E {
+                // Out-of-range dimensions fall back to default 5.37 MHz 32x30 mode and return
+                // A=1, X=$1F, Y=$00, C=1, V=0 (confirmed via forge-firmware on Godzilla,
+                // Shin Megami Tensei, Dragon Knight II, Madou Monogatari I, and Jantei Monogatari 3).
+                let ctrl = hw.vce.control & !0x03;
+                hw.vce.write(0, ctrl);
+                let mwr_lo = hw.ram[ram::VDC_MWR] & 0xF0;
+                hw.ram[ram::VDC_MWR] = mwr_lo;
+                hw.ram[ram::DOT_CLOCK] = 0;
+                hw.ram[ram::SCR_W_TILES] = 0x20;
+                hw.ram[ram::SCR_H_TILES] = 0x1E;
+                hw.vdc.regs[0x09] = u16::from(mwr_lo);
+                hw.vdc.regs[0x0A] = 0x0202;
+                hw.vdc.regs[0x0B] = 0x041F;
+                hw.vdc.regs[0x0C] = 0x0F02;
+                hw.vdc.regs[0x0D] = 0x00EF;
+                hw.vdc.regs[0x0E] = 0x0003;
+                hw.ram[zp::VDC_REG] = 0x09;
                 cpu.a = 0x01;
-                cpu.y = dot_mwr;
+                cpu.x = 0x1F;
+                cpu.y = 0x00;
                 cpu.p |= flag::C;
+                cpu.p &= !flag::V;
                 set_nz(cpu, 0x01);
             } else {
+                let ctrl = (hw.vce.control & !0x03) | dot;
+                hw.vce.write(0, ctrl);
+                let (hsr, hde, dot_mwr): (u16, u8, u8) = match dot {
+                    0 => (0x0202, 0x04, 0x00), // 5.37 MHz
+                    1 => (0x0302, 0x04, 0x0A), // 7.16 MHz
+                    _ => (0x0502, 0x04, 0x0A), // 10.74 MHz
+                };
+                let mwr_lo = (hw.ram[ram::VDC_MWR] & 0xF0) | dot_mwr;
                 let hdw = cpu.x - 1;
-                let vdw = (u16::from(cpu.y.max(1)) * 8).saturating_sub(1);
+                let vdw = (u16::from(cpu.y) * 8).saturating_sub(1);
+                hw.ram[ram::VDC_MWR] = mwr_lo;
+                hw.ram[ram::DOT_CLOCK] = dot;
+                hw.ram[ram::SCR_W_TILES] = cpu.x;
+                hw.ram[ram::SCR_H_TILES] = cpu.y;
+                hw.vdc.regs[0x09] = u16::from(mwr_lo);
+                hw.vdc.regs[0x0A] = hsr;
                 hw.vdc.regs[0x0B] = (u16::from(hde) << 8) | u16::from(hdw);
                 hw.vdc.regs[0x0C] = 0x0F02;
                 hw.vdc.regs[0x0D] = vdw;
                 hw.vdc.regs[0x0E] = 0x0003;
-                hw.ram[ram::SCR_W_TILES] = cpu.x;
-                hw.ram[ram::SCR_H_TILES] = cpu.y;
+                hw.ram[zp::VDC_REG] = 0x09;
                 cpu.a = mwr_lo;
                 cpu.x = hdw;
                 cpu.y = dot_mwr;
@@ -1690,6 +1706,26 @@ pub(crate) fn dispatch(entry_idx: usize, cpu: &mut Huc6280, hw: &mut Hardware) {
             hw.vdc.write(2, cpu.a);
             hw.vdc.write(3, cpu.x);
             hw.vdc.write(0, 0x02);
+            hw.ram[zp::VDC_REG] = 0x02;
+            cpu.a = 0x02;
+            set_nz(cpu, 0x02);
+        }
+        // 59: EX_SETDMA ($E0B1) — triggers VDC VRAM-to-VRAM DMA: SOUR=_bx, DESR=_dx, LENR=_cx - 1
+        // (confirmed via forge-firmware on Mahjong Sword and Super Real Mahjong PII-III Custom).
+        59 => {
+            let sour = read16_zp(hw, zp::BL);
+            let desr = read16_zp(hw, zp::DL);
+            let lenr = read16_zp(hw, zp::CL).saturating_sub(1);
+            hw.vdc.write(0, 0x10); // SOUR
+            hw.vdc.write(2, (sour & 0xFF) as u8);
+            hw.vdc.write(3, (sour >> 8) as u8);
+            hw.vdc.write(0, 0x11); // DESR
+            hw.vdc.write(2, (desr & 0xFF) as u8);
+            hw.vdc.write(3, (desr >> 8) as u8);
+            hw.vdc.write(0, 0x12); // LENR (triggers VRAM->VRAM DMA)
+            hw.vdc.write(2, (lenr & 0xFF) as u8);
+            hw.vdc.write(3, (lenr >> 8) as u8);
+            hw.vdc.write(0, 0x02); // Restore VWR
             hw.ram[zp::VDC_REG] = 0x02;
             cpu.a = 0x02;
             set_nz(cpu, 0x02);

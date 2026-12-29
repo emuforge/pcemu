@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(console.ram()[0x49], 32);
         assert!(console.ram()[0x0540..0x0560].iter().any(|&b| b != 0));
         assert_eq!(console.ram()[0x4A], 1);
-        assert_eq!(console.ram()[0x0246], 0x1C);
+        assert_eq!(console.ram()[0x0246], 0x1E);
         assert_eq!(console.ram()[0x02EB], 0x12);
         assert_eq!(console.ram()[0x02EC], 0x34);
         assert_eq!(console.ram()[0x4B], 0);

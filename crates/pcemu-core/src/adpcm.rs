@@ -264,6 +264,7 @@ impl Adpcm {
                     self.end_reached = true;
                     if (self.control & 0x40) != 0 {
                         self.playing = false;
+                        self.control &= !0x60;
                         self.current_sample = 0;
                         return 0;
                     }
@@ -344,5 +345,20 @@ mod tests {
         assert_eq!(adpcm.read_data(), 0x11);
         assert_eq!(adpcm.read_data(), 0x22);
         assert_eq!(adpcm.read_data(), 0x33);
+    }
+
+    #[test]
+    fn adpcm_auto_stop_clears_control_play_bits() {
+        let mut adpcm = Adpcm::new();
+        adpcm.length = 2;
+        adpcm.write_freq(0x0E);
+        adpcm.write_control(0x60); // play + auto-stop
+        assert_eq!(adpcm.control & 0x60, 0x60);
+        for _ in 0..100 {
+            let _ = adpcm.step_sample_44k();
+        }
+        assert!(!adpcm.playing);
+        assert!(adpcm.end_reached);
+        assert_eq!(adpcm.control & 0x60, 0);
     }
 }
