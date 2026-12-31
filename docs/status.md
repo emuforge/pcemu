@@ -30,7 +30,7 @@ progress.
 
 | Target / Tool | Status |
 |---|---|
-| Standalone app (`apps/pcemu`) | Runs on Linux (x86-64/arm64, glibc and musl), macOS (universal), iOS (arm64), Windows (x86-64), and Android (arm64) via `forge-app`. Supports menu overlay, 21 settings, controls, ten savestate slots with thumbnails, fast forward, BRAM saves, `--core`, `--control`, and default-built extras (TurboPad I/II autofire, RGB/Composite palette, overscan, Hi-res/NTSC blend, CPU overclock with 1x PSG/TIQ lock, sprite-limit removal, CD-DA/ADPCM/PSG mix volumes). |
+| Standalone app (`apps/pcemu`) | Runs on Linux (x86-64/arm64, glibc and musl), macOS (universal), iOS (arm64), Windows (x86-64), and Android (arm64) via `forge-app`. Supports `forge-app`'s shared 16-language mini-frontend pause menu, 21 settings, controls, ten savestate slots with thumbnails, fast forward, BRAM saves, `--core`, `--control`, and default-built extras (TurboPad I/II autofire, RGB/Composite palette, overscan, Hi-res/NTSC blend, CPU overclock with 1x PSG/TIQ lock, sprite-limit removal, CD-DA/ADPCM/PSG mix volumes). |
 | Libretro + `forge-c` core (`apps/pcemu-libretro`) | Dual-exports libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`) with embedded controller assets and HuCard/disc identification; published for Linux, macOS, Windows, Android, and iOS (`pcemu_core.framework`). |
 | WebAssembly core (`apps/pcemu-wasm`) | Zero-import browser Wasm build supporting `.pce`, `.sgx`, `.chd`, and `.zip`. |
 | Developer tool (`apps/pcemu-dev`) | Headless `run`, `verify`, `core`, `reload`, `shot`, `wav`, and `info` commands, plus dev-only `--features firmware` (`compare`, `boundary`, `romreads`). |

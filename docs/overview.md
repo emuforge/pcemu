@@ -30,8 +30,10 @@ project (`SingleStepTests/huc6280`). Full source boundaries and credits are in
   ADPCM, and the 2 MB Arcade Card ([Architecture](architecture.md)).
 - **Built-in Super System Card 3.0 replacement.** Boots CD-ROM2, Super CD-ROM2, and Arcade Card
   discs directly with a 77-entry `$E000`-`$E0E6` jump table, native HuC6280 interrupt dispatchers,
-  Sector 1 IPL splash loader, `"HUBM"` 2 KB BRAM filesystem, and an original 16x16 / 12x12 bitmap
-  font renderer for `EX_GETFNT` ([System Card replacement](hw/system-card.md)).
+  Sector 1 IPL splash loader, `"HUBM"` 2 KB BRAM filesystem, a full JIS X 0208 12x12 and 16x16
+  open-source bitmap font for `EX_GETFNT`, `PSG_BIOS`/`PSG_DRIVE` MML music and SFX sequencer,
+  `GRP_BIOS` 2D bitmap/vector/font subsystem, continuous >64 KB `AD_CPLAY` ADPCM streaming, and
+  VBlank-paced `CD_READ` ([System Card replacement](hw/system-card.md)).
 - **Fast deterministic execution.** Instruction prefetch, precomputed 8 KB HuCard bank offset
   tables, dedicated HuCard and CD-ROM2 bus fast paths, pure-memory wait-loop skipping, `planes4`
   VDC tile and sprite rendering, direct-to-framebuffer scanlines, and cached lazy PSG/CD-ROM2 audio

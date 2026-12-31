@@ -38,7 +38,7 @@ hardware. **State** is *done*, *started*, *planned*, or *not for this console* w
 | Controller: PC Engine Mouse | planned (port selector exposed in Controls menu; core protocol planned) |
 | CD-ROM2 / Super CD-ROM2 (SCSI-1 over `.cue`/`.bin`/`.chd`/`.zip`, 64 KB + 192 KB RAM, CD-DA, OKI MSM5205 ADPCM) | done |
 | Arcade Card Pro / Duo (2 MB DRAM, 4 auto-incrementing ports, 32-bit shift/rotate register) | done |
-| Built-in open-source Super System Card 3.0 BIOS replacement | started (boots discs with 77-entry jump table, BRAM filesystem, IPL splash, and `EX_GETFNT`; MML sequencer and paced `CD_READ` remain in progress) |
+| Built-in open-source Super System Card 3.0 BIOS replacement | done (boots discs with 77-entry jump table, BRAM filesystem, IPL splash, JIS X 0208 12x12 and 16x16 `EX_GETFNT` bitmap font, `PSG_BIOS`/`PSG_DRIVE` MML music/SFX sequencer, `GRP_BIOS` 2D bitmap/font subsystem, continuous >64 KB `AD_CPLAY` streaming, and VBlank-paced `CD_READ`) |
 
 ## Extras
 
