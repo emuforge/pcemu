@@ -3,6 +3,58 @@
 Versioned release notes for pcemu. Live per-game test results are maintained separately in the
 [compatibility database](https://emuforge.org/emulators/pcemu/compatibility/).
 
+## 0.1.2
+
+Major built-in Super System Card 3.0 upgrades (`GRP_BIOS`, `PSG_BIOS`/`PSG_DRIVE` MML sequencer,
+full JIS X 0208 bitmap font, >64 KB `AD_CPLAY` streaming, VBlank-paced `CD_READ`, `PCE0` v3
+savestates), VDC/VCE/ADPCM/CD-ROM2 accuracy fixes, and shared `forge` platform upgrades.
+
+### Built-in Super System Card 3.0 and CD-ROM2
+
+- **`GRP_BIOS` (`$E0DB`) 2D graphics subsystem:** Added built-in 2D bitmap, vector, and
+  Shift-JIS/ASCII font rendering (`GR_INIT` through `GR_PUTC`) over row-major 8x8 planar VRAM,
+  serialized in `GRPB` v1 inside `PCE0` v3 savestates (older `PCE0` v1/v2 states remain loadable).
+- **`PSG_BIOS` / `PSG_DRIVE` MML music and SFX sequencer:** Implemented the built-in System Card
+  3.0 MML driver (`PSGD` v1 savestate section) so CD titles driven by the System Card PSG
+  sequencer play music and sound effects.
+- **Full JIS X 0208 bitmap font for `EX_GETFNT`:** Added a complete open-source 12x12 and 16x16
+  JIS X 0208 bitmap font for Shift-JIS and kanji text rendering.
+- **Continuous >64 KB `AD_CPLAY` streaming and VBlank-paced `CD_READ`:** Supported >64 KB ADPCM
+  streaming with 24-bit sector counts and ring-buffer refilling in both audio and headless modes
+  (`CDRM` v2 savestates, backward-compatible with v1), paced built-in `CD_READ` across VBlank
+  frames according to the configured CD speed, exposed post-dispatch IRQ1/TIQ bodies for safe
+  chaining, and added VSync and VBlank color-command helpers.
+- **System Card call and math fixes:** Fixed `EX_VSYNC`, `EX_SATCLR`, `EX_SCRMOD` (including
+  fallback behavior), `EX_SPRPUT`, `EX_HMOD`, `EX_SCRSIZ`, `EX_COLORCMD`, `EX_DOTMOD`, `EX_SETDMA`,
+  `AD_READ`, `AD_PLAY`, `AD_STAT`, `CD_STAT`, `CD_PCMRD`, `CD_FADE`, `MA_SIN`/`MA_COS`/`MA_ATN`,
+  IRQ1 joypad masking, and CD/math return flags.
+
+### Core hardware fixes
+
+- **VDC, VCE, ADPCM, and SubQ accuracy:** Isolated the VDC `VWR` low-byte latch from other
+  register writes, fixed the ADPCM 2-byte read pipeline (`ADPC` v2, backward-compatible with v1)
+  and auto-stop control bits, fixed SubQ relative MSF reporting, fixed VCE composite palette
+  writes, and advanced CD-ROM2 audio in headless mode while wrapping scanlines cleanly in
+  `step_instruction`.
+
+### Platform and ecosystem (`forge` `33bd5a5`)
+
+- **Shared mini-frontend pause menu:** Standalone builds use `forge-app`'s shared in-game pause
+  menu with 16 languages matching the OS locale automatically, DPI-aware landscape and portrait
+  layouts, savestate slot cards with thumbnails, and mouse, keyboard, gamepad, and touch
+  navigation.
+- **Cross-platform savestates (`forge-state` / `EMUFORG`):** Updated shared savestate packaging for
+  interoperability across standalone builds, the [emuforge frontend](https://emuforge.org/frontend/),
+  [emuserver](https://emuforge.org/server/), and [wasmemu](https://emuforge.org/web/).
+- **Android ADPF performance hints:** Reports frame timing to Android's Performance Hint Manager
+  for steadier frame pacing on mobile devices.
+- **WebAssembly and `wasmemu`:** Uses `forge`'s shared `emuforge-worker.mjs` runtime with a 180 ms
+  audio latency cap and `wasmemu-ui.wasm` overlay, with automatic `stable` and `nightly` channel
+  publishing to `wasmemu.emuforge.org`.
+- **Verification and documentation:** Added binary smoke checks (`bins`) to `tools/check.sh` and
+  updated repository documentation for the full emuforge ecosystem (`emuforge` frontend,
+  `emuserver` with on-demand CD-ROM2 disc streaming, and `wasmemu`).
+
 ## 0.1.1
 
 The same emulation as 0.1.0, with the newer shared app and core interface from `forge`.
